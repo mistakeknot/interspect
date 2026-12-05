@@ -56,6 +56,47 @@ digest.
 - The judge seat can use tools in its own sandbox. Diffs and review text are untrusted input, so
   they are sanitised and size-capped, and the scratch directory holds nothing of value.
 
+## Judge failures and recovery
+
+Each dispatcher call writes a JSON row to the run's stderr and records it in
+`judgments-state.json` under `log`. The row includes the dispatcher's exit code
+and the failure class. The class comes from the matching dispatch receipt when
+available, or from specific dispatcher diagnostics. Unrecognized failures are
+`unknown`. A driver timeout has a null process exit code.
+
+`stderr_tail` keeps up to 4096 bytes of recognized diagnostic markers. The
+SHA-256 in `stderr_remainder_sha256` covers raw stderr lines that were omitted
+or shortened. This keeps prefixed, truncated, and otherwise transformed prompt
+echoes out of the log. SIGINT and SIGTERM stop the active dispatch process group
+before the driver exits.
+
+| Driver exit | Meaning |
+| --- | --- |
+| 3 | Paused by the account pool headroom check before a call |
+| 4 | Dispatch failure after any allowed retry |
+| 5 | Dispatcher reported `denied` or `quota`, or an earlier block still applies |
+
+A refusal records the frozen input and selected routing-policy SHA-256 hashes.
+A denied call remains blocked until one of those hashes changes. A quota block,
+including a rate limit, also expires after 24 hours. While the block applies,
+the driver reports `blocked since <date>: <class>` without calling the dispatcher.
+New source receipts leave an already frozen week's hash in place. A `transient`
+or `unknown` failure gets one retry after a recorded five-second wait. An
+`oversize` failure stops immediately.
+
+The state file is replaced atomically. A finished stage or calibration call and
+its log row share a checkpoint. A dispatch that exits unsuccessfully leaves
+its stage unfinished. If the process is killed before the checkpoint is
+replaced, recovery starts from the last committed checkpoint.
+
+Call rows carry `dispatch_id`, `attempt_id` from the matched ledger receipt,
+`repository`, `pr_number`, `head_sha` and `receipt_path`. For a batch with
+several receipts, `items` carries the anchors for each receipt and the
+top-level fields carry values common to all items. Missing anchors are null.
+The dispatcher also receives the judged PR's repository slug as the project,
+its owner/repo as the repository, and its positive PR number. Unavailable
+caller anchors are unset.
+
 ## Design
 
 - A PR belongs to the week of its first review of any verdict. The frame is the

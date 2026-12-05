@@ -14,9 +14,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import pathlib
-import subprocess
 import sys
 
 from . import core, driver
@@ -95,13 +95,16 @@ def cmd_run(a) -> int:
     out_root.mkdir(parents=True, exist_ok=True)
     receipt_rows = driver.read_receipts(pathlib.Path(a.receipts))
     index = driver.TextIndex([pathlib.Path(r) for r in a.text_root], receipts=receipt_rows)
-    env = driver.Env(
-        evidence=driver.make_real_evidence(index),
-        dispatch=driver.make_real_dispatch(pathlib.Path(a.clavain_root),
-                                           pathlib.Path(a.decision_context), pathlib.Path(a.ledger)),
-        quota=driver.real_quota,
-        now=lambda: now)
+    selected_root = pathlib.Path(a.clavain_root)
     try:
+        policy = selected_root / "config" / "routing.yaml"
+        env = driver.Env(
+            evidence=driver.make_real_evidence(index),
+            dispatch=driver.make_real_dispatch(selected_root, pathlib.Path(a.decision_context), pathlib.Path(a.ledger)),
+            quota=driver.real_quota,
+            now=lambda: now,
+            policy_sha256=lambda: hashlib.sha256(policy.read_bytes()).hexdigest(),
+            log_call=lambda row: print(json.dumps(row, sort_keys=True), file=sys.stderr, flush=True))
         summary = driver.run_week(env, receipt_rows, out_root,
                                   week=a.week, with_calibration=not a.no_calibration)
     except ValueError as exc:
@@ -110,7 +113,10 @@ def cmd_run(a) -> int:
     except driver.Paused as exc:
         print(f"paused: {exc}; rerun to resume", file=sys.stderr)
         return 3
-    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+    except driver.Blocked as exc:
+        print(str(exc), file=sys.stderr)
+        return 5
+    except (RuntimeError, OSError) as exc:
         print(f"judge dispatch failed: {exc}; finished calls are kept, rerun to resume", file=sys.stderr)
         return 4
     print(json.dumps(summary, sort_keys=True))

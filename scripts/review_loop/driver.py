@@ -19,12 +19,17 @@ import fcntl
 import hashlib
 import json
 import math
+import os
 import pathlib
 import random
 import re
+import signal
 import subprocess
+import tempfile
+import threading
 import uuid
-from collections import Counter
+from collections import Counter, deque
+from time import sleep
 from typing import Callable
 
 from . import core, judge
@@ -36,11 +41,33 @@ MAX_TEXT_BYTES = 20_000
 SECOND_JUDGE_ITEMS = 5
 CALIBRATION_FILE = pathlib.Path(__file__).with_name("calibration.json")
 CALIBRATION_MIN_MATCH = 8
+STDERR_TAIL_BYTES = 4096
+DISPATCH_TIMEOUT_SECONDS = 1500
+RETRY_WAIT_SECONDS = 5
+QUOTA_BLOCK_TTL = dt.timedelta(hours=24)
+BLOCKING_CLASSES = {"denied", "quota"}
+FAILURE_CLASSES = BLOCKING_CLASSES | {"oversize", "transient", "unknown"}
+_REPOSITORY = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9._-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
+_PROJECT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_PR_NUMBER = re.compile(r"[1-9][0-9]{0,15}")
 SHA_RE = re.compile(r"\b[0-9a-f]{40}\b")
 
 
 class Paused(Exception):
     """The run stopped before it finished (quota). Files written so far stay."""
+
+
+class DispatchFailed(RuntimeError):
+    def __init__(self, row: dict):
+        self.row = row
+        super().__init__(f"{row['tag']}: {row['exit_class']} (exit {row['exit_code']})")
+
+
+class Blocked(RuntimeError):
+    """A persisted dispatch refusal for this frozen input and policy."""
+
+    def __init__(self, block: dict):
+        super().__init__(f"blocked since {block['since']}: {block['exit_class']}")
 
 
 # ------------------------------------------------------------------ helpers
@@ -133,16 +160,19 @@ def _receipt_block(round_: int, head: str | None, ev: dict, *, stage_b: bool, st
 
 # --------------------------------------------------------------- environment
 
+def _noop(*_a) -> None:
+    return None
+
+
 @dataclasses.dataclass
 class Env:
-    """Everything external. ``evidence(pr, block)`` returns a dict with keys
-    text, diff, spec, outcome (each may be None). ``dispatch(prompt, reviewer,
-    tag)`` returns {"text", "identity", "effort", "dispatch_id", "exit_code"}.
-    ``quota()`` returns the account list."""
+    """External evidence, dispatch, quota, clock and run log."""
     evidence: Callable[[str, dict], dict]
     dispatch: Callable[[str, str, str], dict]
     quota: Callable[[], list[dict]]
     now: Callable[[], dt.datetime]
+    policy_sha256: Callable[[], str | None] = lambda: None
+    log_call: Callable[[dict], None] = _noop
 
 
 def _check_quota(env: Env) -> None:
@@ -154,28 +184,72 @@ def _check_quota(env: Env) -> None:
         raise Paused(why)
 
 
-def _call_judge(env: Env, prompt: str, reviewer: str, tag: str, log: list[dict]) -> dict:
-    _check_quota(env)
-    res = env.dispatch(prompt, reviewer, tag)
-    lab_j, lab_r = core.lab_of(res.get("identity") or ""), core.lab_of(reviewer)
-    log.append({"tag": tag, "identity": res.get("identity"), "effort": res.get("effort"),
-                "dispatch_id": res.get("dispatch_id"), "exit_code": res.get("exit_code"),
-                "reviewer": reviewer,
-                "same_lab": bool(res.get("identity")) and lab_j == lab_r,
-                "identity_unknown": not res.get("identity")})
-    if res.get("exit_code") not in (0, None):
-        raise RuntimeError(f"judge dispatch {tag} exited {res.get('exit_code')}")
-    return judge.parse_judgment(res["text"])
+def _pr_anchor(key: str) -> tuple[str | None, int | None]:
+    repository, separator, number = key.rpartition("#")
+    if not separator or not _REPOSITORY.fullmatch(repository):
+        return None, None
+    pr_number = int(number) if _PR_NUMBER.fullmatch(number) else None
+    if pr_number is not None and pr_number > 2**53 - 1:
+        pr_number = None  # largest exact integer accepted by the receipt writer
+    return repository, pr_number
 
 
-def _try_judge(env: Env, prompt: str, reviewer: str, tag: str, log: list[dict]) -> dict | None:
-    """A reply that cannot be parsed or validated is recorded and returns None,
-    so the receipts concerned stay unresolved instead of stopping the week."""
-    try:
-        return _call_judge(env, prompt, reviewer, tag, log)
-    except (ValueError, TypeError, AttributeError, KeyError) as exc:
-        log.append({"tag": tag, "unparseable": str(exc)[:200]})
-        return None
+def _caller_anchor_env(tag: str) -> dict[str, str | None]:
+    # A/B tags may carry a reviewer lab suffix. S carries a receipt round.
+    # Synthetic calibration tags have no PR, even if their IDs look like one.
+    stage, _, item = tag.partition(":")
+    repository, number = _pr_anchor(item.partition(":")[0]) if stage in {"A", "B", "S"} else (None, None)
+    slug = repository.rsplit("/", 1)[-1] if repository else ""
+    return {
+        "CLAVAIN_DISPATCH_PROJECT": slug if _PROJECT.fullmatch(slug) else None,
+        "CLAVAIN_DISPATCH_REPOSITORY": repository,
+        "CLAVAIN_DISPATCH_PR_NUMBER": str(number) if number is not None else None,
+    }
+
+
+def _call_anchors(blocks: list[dict]) -> dict:
+    items = [{"repository": b.get("repository"), "pr_number": b.get("pr_number"),
+              "head_sha": b.get("head"), "receipt_path": b.get("receipt_path")} for b in blocks]
+    # A batch can contain several heads. Scalar fields express common values,
+    # and the item list retains the individual join keys.
+    common = {}
+    for field in ("repository", "pr_number", "head_sha", "receipt_path"):
+        values = {item[field] for item in items}
+        common[field] = values.pop() if len(values) == 1 else None
+    return dict(common, items=items)
+
+
+def _try_judge(env: Env, prompt: str, reviewer: str, tag: str, log: list[dict],
+               save: Callable[[], None], blocks: list[dict]) -> dict | None:
+    anchors = _call_anchors(blocks)
+    for attempt in range(2):
+        _check_quota(env)
+        res = env.dispatch(prompt, reviewer, tag)
+        identity = res.get("identity")
+        code = res.get("exit_code")
+        exit_class = res.get("exit_class") or ("unknown" if code not in (0, None) else None)
+        row = dict(anchors, tag=tag, identity=identity, effort=res.get("effort"),
+                   dispatch_id=res.get("dispatch_id"), attempt_id=res.get("attempt_id"),
+                   exit_code=code, exit_class=exit_class, stderr_tail=res.get("stderr_tail", ""),
+                   stderr_remainder_sha256=res.get("stderr_remainder_sha256"),
+                   reviewer=reviewer, same_lab=bool(identity) and core.lab_of(identity) == core.lab_of(reviewer),
+                   identity_unknown=not identity)
+        log.append(row)
+        if exit_class is None:
+            try:
+                return judge.parse_judgment(res["text"])
+            except (ValueError, TypeError, AttributeError, KeyError):
+                row["unparseable"] = True
+                return None
+            finally:
+                env.log_call(row)
+        if attempt == 0 and exit_class in {"transient", "unknown"}:
+            row["retry_wait_seconds"] = RETRY_WAIT_SECONDS
+            save()
+            env.log_call(row)
+            sleep(RETRY_WAIT_SECONDS)
+            continue
+        raise DispatchFailed(row)
 
 
 # ------------------------------------------------------------------- judging
@@ -198,10 +272,6 @@ def _reply_receipts(j: dict | None) -> dict:
 
 def _from_reply(r: dict, rd: int) -> dict:
     return dict(r, round=rd, text_recovered=True)
-
-
-def _noop(*_a) -> None:
-    return None
 
 
 def judge_pr(env: Env, s: dict, frame_blocks: dict, log: list[dict], part: dict | None = None,
@@ -236,7 +306,8 @@ def judge_pr(env: Env, s: dict, frame_blocks: dict, log: list[dict], part: dict 
         suffix = "" if len(groups) == 1 else f":{lab}"
         if not all(str(rd) in done_a for rd in rounds):
             recs = [_receipt_block(rd, blocks[rd]["head"], evid[rd], stage_b=False, stage_a=None) for rd in rounds]
-            ja = _try_judge(env, stage_prompt(pr, recs, outcome_aware=False), reviewer, f"A:{pr}{suffix}", log)
+            ja = _try_judge(env, stage_prompt(pr, recs, outcome_aware=False), reviewer, f"A:{pr}{suffix}", log,
+                            save, [blocks[rd] for rd in rounds])
             by_a = _reply_receipts(ja)
             for rd in rounds:
                 r = by_a.get(rd) or _unresolved(rd, "no_judgment" if ja else "judge_unparseable")
@@ -249,7 +320,8 @@ def judge_pr(env: Env, s: dict, frame_blocks: dict, log: list[dict], part: dict 
             else:
                 recs = [_receipt_block(rd, blocks[rd]["head"], evid[rd], stage_b=True, stage_a=done_a[str(rd)])
                         for rd in rounds]
-                jb = _try_judge(env, stage_prompt(pr, recs, outcome_aware=True), reviewer, f"B:{pr}{suffix}", log)
+                jb = _try_judge(env, stage_prompt(pr, recs, outcome_aware=True), reviewer, f"B:{pr}{suffix}", log,
+                                save, [blocks[rd] for rd in rounds])
                 by_b = _reply_receipts(jb)
                 for rd in rounds:
                     r = by_b.get(rd) or _unresolved(rd, "no_judgment" if jb else "judge_unparseable")
@@ -285,7 +357,8 @@ def second_judge(env: Env, sample: list[dict], frame_blocks: dict, stage_a: dict
             if not ev.get("text"):
                 continue  # text no longer retrievable: skip the item, never judge an empty finding
             rec = _receipt_block(rd, block["head"], ev, stage_b=False, stage_a=None)
-            j2 = _try_judge(env, stage_prompt(pr, [rec], outcome_aware=False), block["reviewer"], f"S:{pr}:{rd}", log)
+            j2 = _try_judge(env, stage_prompt(pr, [rec], outcome_aware=False), block["reviewer"], f"S:{pr}:{rd}", log,
+                            save, [block])
             r2 = next((r for r in (j2 or {"receipts": []})["receipts"] if r["round"] == rd), None)
             r1 = next(r for r in stage_a[pr]["receipts"] if r["round"] == rd)
             done[key] = {"pr": pr, "round": rd, "judge1": _outcome_of(r1),
@@ -310,7 +383,8 @@ def calibrate(env: Env, log: list[dict], items: list[dict] | None = None, done: 
             continue
         rec = _receipt_block(1, None, {"text": it["finding"], "diff": it["diff"], "spec": it["spec"]},
                              stage_b=False, stage_a=None)
-        j = _try_judge(env, stage_prompt(it["id"], [rec], outcome_aware=False), it["reviewer"], f"C:{it['id']}", log)
+        j = _try_judge(env, stage_prompt(it["id"], [rec], outcome_aware=False), it["reviewer"], f"C:{it['id']}", log,
+                       save, [])
         r = next((x for x in (j or {"receipts": []})["receipts"] if x["round"] == 1), None)
         got = _outcome_of(r) if r else "no_judgment"
         done[it["id"]] = {"id": it["id"], "expected": it["expected"], "got": got, "match": got == it["expected"]}
@@ -352,7 +426,9 @@ def run_week(env: Env, receipt_rows: list[dict], out_root: pathlib.Path, *, week
 
 
 def _rows_digest(rows: list[dict]) -> str:
-    blob = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str)
+    # Source locations are attribution, independent of the frozen receipt data.
+    payload = [{k: v for k, v in row.items() if k != "_receipt_path"} for row in rows]
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -370,7 +446,22 @@ def _run_locked(env: Env, receipt_rows: list[dict], run_dir: pathlib.Path, week:
         _save(snap_path, snap)
     drawn = core.draw(snap["population"]["frame"], snap["manifest"]["bootstrap_seed"])
     _save(run_dir / "sample.json", drawn)
-    frame_blocks = {f["pr"]: f["blocks"] for f in snap["population"]["frame"]}
+    input_sha256 = snap.get("input_rows_sha256") or snap["manifest"]["population_sha256"]
+    receipt_paths = snap.get("receipt_paths", {})
+    if "receipt_paths" not in snap and snap.get("input_rows_sha256") == digest:
+        # Backfill pre-attribution snapshots only from their original rows.
+        receipt_paths = core.receipt_paths(core.load_receipts(receipt_rows))
+        if receipt_paths:
+            snap["receipt_paths"] = receipt_paths
+            _save(snap_path, snap)
+    frame_blocks = {}
+    for pr in snap["population"]["frame"]:
+        repository, number = _pr_anchor(pr["pr"])
+        frame_blocks[pr["pr"]] = [
+            dict(block, repository=repository, pr_number=number,
+                 receipt_path=receipt_paths.get(pr["pr"], {}).get(str(block["round"])))
+            for block in pr["blocks"]
+        ]
     state = _load_json(run_dir / "judgments-state.json", {})
     for k, v in (("a", {}), ("b", {}), ("changes", {}), ("log", []), ("partial", {}), ("second_items", {}),
                  ("cal_rows", {})):
@@ -379,6 +470,15 @@ def _run_locked(env: Env, receipt_rows: list[dict], run_dir: pathlib.Path, week:
     log = state["log"]
     path = run_dir / "judgments-state.json"
     save = lambda: _save(path, state)  # noqa: E731
+    block_key = {"input_sha256": input_sha256, "policy_sha256": env.policy_sha256()}
+    block = state.get("blocked")
+    if block and all(block.get(k) == v for k, v in block_key.items()):
+        expired = block["exit_class"] == "quota" and now - core.parse_time(block["since"]) >= QUOTA_BLOCK_TTL
+        if not expired:
+            raise Blocked(block)
+    if block:
+        del state["blocked"]
+        save()
     try:
         for s in drawn["sample"]:
             if s["pr"] in state["a"]:
@@ -397,6 +497,17 @@ def _run_locked(env: Env, receipt_rows: list[dict], run_dir: pathlib.Path, week:
             save()
     except Paused:
         save()
+        raise
+    except DispatchFailed as exc:
+        exit_class = exc.row["exit_class"]
+        exc.row.update(block_key)
+        if exit_class in BLOCKING_CLASSES:
+            state["blocked"] = dict(block_key, exit_class=exit_class,
+                                    since=now.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        save()
+        env.log_call(exc.row)
+        if exit_class in BLOCKING_CLASSES:
+            raise Blocked(state["blocked"]) from None
         raise
     return finish_week(run_dir, snap, drawn, state)
 
@@ -429,10 +540,11 @@ def finish_week(run_dir: pathlib.Path, snap: dict, drawn: dict, state: dict) -> 
 
 def render_judge_section(state: dict, agg_a: dict, agg_b: dict) -> str:
     lines = ["", "## Judging", ""]
-    ids = sorted({(e.get("identity") or "unknown", e.get("effort") or "unknown") for e in state["log"]})
+    judgments = [row for row in state["log"] if not row.get("exit_class")]
+    ids = sorted({(e.get("identity") or "unknown", e.get("effort") or "unknown") for e in judgments})
     lines.append("Judge identities from the dispatch receipts: " + ", ".join(f"{i} ({e})" for i, e in ids) + ".")
-    same = [e["tag"] for e in state["log"] if e.get("same_lab")]
-    unknown = [e["tag"] for e in state["log"] if e.get("identity_unknown")]
+    same = [e["tag"] for e in judgments if e.get("same_lab")]
+    unknown = [e["tag"] for e in judgments if e.get("identity_unknown")]
     if same:
         lines.append(f"Same-lab exception: {len(same)} judge call(s) ran on the reviewer's lab ({', '.join(same[:5])}).")
     if unknown:
@@ -465,7 +577,7 @@ def read_receipts(root: pathlib.Path) -> list[dict]:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict):
-            rows.append(data)
+            rows.append(dict(data, _receipt_path=str(path.absolute())))
     return rows
 
 
@@ -578,34 +690,140 @@ def make_real_evidence(text_index: TextIndex) -> Callable[[str, dict], dict]:
     return evidence
 
 
-def ledger_identity(ledger: pathlib.Path, dispatch_id: str) -> tuple[str | None, str | None]:
-    """Model and effort that actually ran, from the dispatch run receipt for
-    ``dispatch_id``. Reads the top-level fields the dispatcher writes and, as a
-    fallback, an ``execution`` object. Prefers a completed attempt."""
-    if not ledger.exists():
-        return None, None
-    best = None
-    for line in ledger.read_text().splitlines()[-2000:]:
+def _ledger_attempt(ledger: pathlib.Path, dispatch_id: str) -> tuple:
+    """Prefer the latest completed receipt; keep its identity and attempt ID together."""
+    best = {}
+    try:
+        with ledger.open(encoding="utf-8", errors="replace") as stream:
+            lines = deque(stream, maxlen=2000)
+    except OSError:
+        return None, None, None, None
+    for line in lines:
         try:
             row = json.loads(line)
         except ValueError:
             continue
         if not isinstance(row, dict) or row.get("dispatch_id") != dispatch_id:
             continue
-        ex = row.get("execution") if isinstance(row.get("execution"), dict) else {}
-        model = row.get("model") or ex.get("model")
-        effort = row.get("effort") or row.get("reasoning_effort") or ex.get("reasoning_effort") or ex.get("effort")
-        if model and (best is None or row.get("outcome") == "completed" or best[2] != "completed"):
-            best = (model, effort, row.get("outcome"))
-    return (best[0], best[1]) if best else (None, None)
+        if row.get("outcome") == "completed" or best.get("outcome") != "completed":
+            best = row
+    ex = best.get("execution") if isinstance(best.get("execution"), dict) else {}
+    model = best.get("model") or ex.get("model")
+    effort = best.get("effort") or best.get("reasoning_effort") or ex.get("reasoning_effort") or ex.get("effort")
+    receipt_class = best.get("failure_class")
+    return model, effort, best.get("attempt_id"), receipt_class if isinstance(receipt_class, str) else None
+
+
+def ledger_identity(ledger: pathlib.Path, dispatch_id: str) -> tuple[str | None, str | None]:
+    model, effort, _, _ = _ledger_attempt(ledger, dispatch_id)
+    return model, effort
+
+
+# Match dispatch.sh's own terminal/fallback envelopes and specific error
+# diagnostics. Generic tool stderr and bare status numbers are not evidence.
+_STDERR_MARKERS = [
+    ("denied", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' failed with (terminal class 'terminal_policy'); fallback suppressed$")),
+    ("denied", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' unavailable \((content_filter_refused)\); trying its declared fallback$")),
+    ("denied", re.compile(r"^Error: .+ (is blocked by dispatch\.sh safety policy)\. ")),
+    ("denied", re.compile(r"^Error: .+ (is not permitted for BB role) '[a-z-]+'$")),
+    ("quota", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' unavailable \((quota_exhausted|rate_limited)\); trying its declared fallback$")),
+    ("quota", re.compile(
+        r"^dispatch: (quota exhausted|rate limited); retrying the same profile through the account pool before model fallback$")),
+    ("oversize", re.compile(
+        r"^((?:API )?Error: prompt (?:is )?too (?:long|large))(?=$|[:.])", re.IGNORECASE)),
+    ("transient", re.compile(
+        r"^((?:API )?Error: (?:connection (?:timed out|refused|reset)|request timed out))(?=$|[:.])",
+        re.IGNORECASE)),
+]
+
+
+def _stderr_evidence(stderr: bytes) -> tuple[set[str], str, str | None]:
+    classes, markers = set(), []
+    remainder = hashlib.sha256()
+    omitted = False
+    for line in stderr.splitlines(keepends=True):
+        text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+        retained = ""
+        for exit_class, pattern in _STDERR_MARKERS:
+            if match := pattern.match(text):
+                classes.add(exit_class)
+                # Retain only fixed-vocabulary fragments. Even a recognized
+                # error line may carry an excerpt of the prompt after it.
+                retained = match[1]
+                markers.append(retained + "\n")
+                break
+        if not retained or retained != text:
+            remainder.update(line)
+            omitted = True
+    tail = "".join(markers).encode()[-STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
+    return classes, tail, remainder.hexdigest() if omitted else None
+
+
+def _exit_class(code: int | None, receipt_class: str | None, markers: set[str], *,
+                timed_out: bool) -> str | None:
+    if code == 0:
+        return None
+    if receipt_class in FAILURE_CLASSES:
+        return receipt_class
+    if code == 25:  # Clavain's review round-limit refusal
+        return "denied"
+    if timed_out:
+        markers.add("transient")
+    return next((kind for kind in ("denied", "quota", "oversize", "transient") if kind in markers), "unknown")
+
+
+def _kill_dispatch_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_dispatch(cmd: list[str], env: dict[str, str]) -> tuple[int | None, bytes, bool]:
+    proc = None
+    interrupted = None
+    handlers = {}
+    timed_out = False
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+        if proc is not None:
+            _kill_dispatch_group(proc)
+
+    # A file keeps a detached descendant's stderr open without trapping us
+    # waiting for pipe EOF after the dispatch process group has been killed.
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    handlers[signum] = signal.signal(signum, stop)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=stderr, env=env, start_new_session=True)
+            if interrupted is not None:
+                _kill_dispatch_group(proc)
+            try:
+                code = proc.wait(timeout=DISPATCH_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_dispatch_group(proc)
+                proc.wait()
+                code = None
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+            if interrupted is not None:
+                raise SystemExit(128 + interrupted)
+        stderr.seek(0)
+        return code, stderr.read(), timed_out
 
 
 def make_real_dispatch(selected_root: pathlib.Path, decision_context: pathlib.Path,
                        ledger: pathlib.Path) -> Callable[[str, str, str], dict]:
-    import os
-    import tempfile
-
-    def dispatch(prompt: str, reviewer: str, _tag: str) -> dict:
+    def dispatch(prompt: str, reviewer: str, tag: str) -> dict:
         did = str(uuid.uuid4())
         with tempfile.TemporaryDirectory(prefix="review-loop-judge-") as tmp:
             work = pathlib.Path(tmp) / "work"  # fresh and empty for every call
@@ -616,13 +834,23 @@ def make_real_dispatch(selected_root: pathlib.Path, decision_context: pathlib.Pa
                        CLAVAIN_ROUTING_POLICY=str(selected_root / "config" / "routing.yaml"),
                        CLAVAIN_DECISION_CONTEXT=str(decision_context), CLAVAIN_DISPATCH_ID=did,
                        CLAVAIN_DISPATCH_RECEIPT_FILE=str(ledger))
-            proc = subprocess.run(
-                ["bash", str(selected_root / "scripts" / "dispatch.sh"), "--role", JUDGE_ROLE,
-                 "--producer-identity", reviewer, "-C", str(work), "-s", "read-only",
-                 "-o", str(of), "--prompt-file", str(pf)],
-                env=env, capture_output=True, text=True, timeout=1500)
-            text = of.read_text() if of.exists() else ""
-        identity, effort = ledger_identity(ledger, did)
+            for key, value in _caller_anchor_env(tag).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            cmd = ["bash", str(selected_root / "scripts" / "dispatch.sh"), "--role", JUDGE_ROLE,
+                   "--producer-identity", reviewer, "-C", str(work), "-s", "read-only",
+                   "-o", str(of), "--prompt-file", str(pf)]
+            try:
+                code, stderr, timed_out = _run_dispatch(cmd, env)
+            except OSError as exc:
+                code, stderr, timed_out = None, f"cannot launch dispatcher: {exc.strerror}".encode(), False
+            text = of.read_text(errors="replace") if code == 0 and of.exists() else ""
+        markers, tail, remainder_sha = _stderr_evidence(stderr)
+        identity, effort, attempt_id, receipt_class = _ledger_attempt(ledger, did)
         return {"text": text, "identity": identity, "effort": effort, "dispatch_id": did,
-                "exit_code": proc.returncode}
+                "attempt_id": attempt_id, "exit_code": code, "stderr_tail": tail,
+                "stderr_remainder_sha256": remainder_sha,
+                "exit_class": _exit_class(code, receipt_class, markers, timed_out=timed_out)}
     return dispatch
