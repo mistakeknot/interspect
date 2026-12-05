@@ -117,6 +117,7 @@ def load_receipts(rows: list[dict]) -> list[dict]:
             "verdict": d.get("verdict"),
             "t": t,
             "dispatch_id": d.get("dispatch_id"),
+            "receipt_path": d.get("_receipt_path"),
         })
     out.sort(key=lambda r: (r["pr"], r["t"], r["head"] or "", r["dispatch_id"] or ""))
     # round = position within the PR timeline
@@ -125,6 +126,15 @@ def load_receipts(rows: list[dict]) -> list[dict]:
         seen[r["pr"]] += 1
         r["round"] = seen[r["pr"]]
     return out
+
+
+def receipt_paths(receipts: list[dict]) -> dict:
+    """Map frozen receipt rounds to their source files, outside the sample hash."""
+    paths = {}
+    for row in receipts:
+        if row.get("receipt_path"):
+            paths.setdefault(row["pr"], {})[str(row["round"])] = row["receipt_path"]
+    return paths
 
 
 def freeze(receipts: list[dict], week: str, run_at: dt.datetime, *, code_version: str,
@@ -181,7 +191,10 @@ def freeze(receipts: list[dict], week: str, run_at: dt.datetime, *, code_version
         "budget": BUDGET,
         "run_at": run_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    return {"manifest": manifest, "population": population}
+    frozen = {"manifest": manifest, "population": population}
+    if paths := receipt_paths(receipts):
+        frozen["receipt_paths"] = paths
+    return frozen
 
 
 # ------------------------------------------------------------------ sample
