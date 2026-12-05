@@ -4,10 +4,13 @@ import json
 import os
 import pathlib
 import signal
+import subprocess
+import sys
+import time
 
 import pytest
 
-from test_driver import Fake, NOW, WEEK, driver, rows
+from test_driver import Fake, NOW, SCRIPTS, WEEK, core, driver, rows
 
 
 @pytest.fixture
@@ -41,7 +44,7 @@ fi
     return root, policy, calls
 
 
-def run_cli(monkeypatch, rig, tmp_path, receipt_rows, waits):
+def run_cli(monkeypatch, rig, tmp_path, receipt_rows, waits, *, now=NOW):
     from review_loop import cli
 
     root, _, _ = rig
@@ -54,16 +57,16 @@ def run_cli(monkeypatch, rig, tmp_path, receipt_rows, waits):
     monkeypatch.setattr(driver, "sleep", waits.append, raising=False)
     return cli.main(["run", "--receipts", str(receipts), "--out-root", str(tmp_path / "out"),
                      "--clavain-root", str(root), "--decision-context", str(tmp_path / "ctx.json"),
-                     "--ledger", str(tmp_path / "ledger.jsonl"), "--run-at", NOW.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "--ledger", str(tmp_path / "ledger.jsonl"), "--run-at", now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                      "--week", WEEK, "--no-calibration"])
 
 
 @pytest.mark.parametrize(("marker", "exit_class", "count", "code"), [
-    ("Error: policy denied", "denied", 1, 5),
-    ("Claude AI usage limit reached", "quota", 1, 5),
+    ("dispatch: 'validation-opus' failed with terminal class 'terminal_policy'; fallback suppressed", "denied", 1, 5),
+    ("dispatch: 'validation-opus' unavailable (quota_exhausted); trying its declared fallback", "quota", 1, 5),
     ("Error: prompt is too long", "oversize", 1, 4),
     ("Error: connection timed out", "transient", 2, 4),
-    ("crashed in startup at line 429", "unknown", 2, 4),
+    ("tool: Permission denied, rate limited, HTTP/2 403, HTTP/2 429", "unknown", 2, 4),
 ])
 def test_dispatch_failure_persists_evidence(rig, tmp_path, monkeypatch, capsys,
                                            marker, exit_class, count, code):
@@ -76,24 +79,28 @@ def test_dispatch_failure_persists_evidence(rig, tmp_path, monkeypatch, capsys,
     assert len(rig[2].read_text().splitlines()) == len(state["log"]) == count
     for row in state["log"]:
         assert row["exit_class"] == exit_class and row["exit_code"] == 1
-        assert row["stderr_tail"].endswith(marker + "\n")
-        assert len(row["stderr_tail"].encode()) == 4096
+        if exit_class == "unknown":
+            assert row["stderr_tail"] == ""
+        else:
+            assert row["stderr_tail"].strip() and row["stderr_tail"].strip() in marker
+        assert len(row["stderr_tail"].encode()) <= 4096
+        assert len(row["stderr_remainder_sha256"]) == 64
         assert "finding for" not in row["stderr_tail"]
         assert row["dispatch_id"] and row["attempt_id"] == "test-attempt"
         assert (row["repository"], row["pr_number"], row["head_sha"]) == (
             "o/r", 1, rows(1, 1)[0]["head_sha"])
         assert row["receipt_path"] == str(tmp_path / "receipts" / "0.json")
     stderr = capsys.readouterr().err
-    assert marker in stderr and state["log"][0]["dispatch_id"] in stderr
+    assert state["log"][0]["dispatch_id"] in stderr
     assert len(waits) == count - 1
     if waits:
         assert state["log"][0]["retry_wait_seconds"] == waits[0]
 
 
 @pytest.mark.parametrize(("changed", "marker", "exit_class"), [
-    ("policy", "Error: policy denied", "denied"),
-    ("frozen input", "Error: policy denied", "denied"),
-    ("policy", "Claude AI usage limit reached", "quota"),
+    ("policy", "dispatch: 'validation-opus' failed with terminal class 'terminal_policy'; fallback suppressed", "denied"),
+    ("frozen input", "dispatch: 'validation-opus' failed with terminal class 'terminal_policy'; fallback suppressed", "denied"),
+    ("policy", "dispatch: 'validation-opus' unavailable (quota_exhausted); trying its declared fallback", "quota"),
 ])
 def test_block_survives_rerun_and_clears_after_change(rig, tmp_path, monkeypatch, capsys,
                                                      changed, marker, exit_class):
@@ -127,7 +134,8 @@ def test_timeout_keeps_stderr_and_reports_no_process_exit(rig, tmp_path, monkeyp
     result = driver.make_real_dispatch(root, tmp_path / "ctx", tmp_path / "ledger")("prompt", "reviewer", "A")
     assert result["exit_code"] is None
     assert result["exit_class"] == "transient"
-    assert result["stderr_tail"] == "partial diagnostic\n"
+    assert result["stderr_tail"] == ""
+    assert len(result["stderr_remainder_sha256"]) == 64
 
 
 @pytest.mark.parametrize("after", [1, 2, 3, 4])
@@ -162,20 +170,19 @@ def test_dispatch_tail_excludes_echoed_prompt_within_tail(rig, tmp_path):
     root, _, _ = rig
     (root / "scripts" / "dispatch.sh").write_text("""
 while [ "$1" != "--prompt-file" ]; do shift; done
-cat "$2" >&2
-echo 'ordinary diagnostic' >&2
+printf '> %s\\n' "$(head -c 15 "$2")" >&2
+printf 'Error: prompt is too long: %s\\n' "$(head -c 15 "$2")" >&2
 exit 1
 """)
     dispatch = driver.make_real_dispatch(root, tmp_path / "ctx", tmp_path / "ledger")
     result = dispatch("private source text\nsecond line\n", "reviewer", "A")
-    assert "private source text" not in result["stderr_tail"]
-    assert "second line" not in result["stderr_tail"]
-    assert "ordinary diagnostic" in result["stderr_tail"]
-    assert result["exit_class"] == "unknown"
+    assert result["stderr_tail"] == "Error: prompt is too long\n"
+    assert len(result["stderr_remainder_sha256"]) == 64
+    assert result["exit_class"] == "oversize"
 
 
 def test_batched_judge_retains_each_receipt_anchor(rig, tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_STDERR", "Error: policy denied")
+    monkeypatch.setenv("FAKE_STDERR", "dispatch: 'validation-opus' failed with terminal class 'terminal_policy'; fallback suppressed")
     receipt_rows = rows(1, 2)
     assert run_cli(monkeypatch, rig, tmp_path, receipt_rows, []) == 5
     state = json.loads((tmp_path / "out" / WEEK / "judgments-state.json").read_text())
@@ -217,3 +224,113 @@ def test_sigkill_before_failure_checkpoint_keeps_prior_json(tmp_path, monkeypatc
     assert len(state["log"]) == 1
     driver.run_week(fake.env(), rows(1, 1), tmp_path, with_calibration=False)
     assert state["log"][0]["tag"] not in fake.calls
+
+
+@pytest.mark.parametrize(("tag", "expected"), [
+    ("A:Example/Widget#42:openai", "Widget|Example/Widget|42"),
+    ("B:Example/Widget#42", "Widget|Example/Widget|42"),
+    ("S:Example/Widget#42:3", "Widget|Example/Widget|42"),
+    ("C:Example/Widget#42", "unset|unset|unset"),
+    ("A:malformed-key", "unset|unset|unset"),
+    ("A:Example/Widget#0", "Widget|Example/Widget|unset"),
+])
+def test_dispatch_env_uses_current_pr_anchors(rig, tmp_path, monkeypatch, tag, expected):
+    root, _, calls = rig
+    for key in ("PROJECT", "REPOSITORY", "PR_NUMBER"):
+        monkeypatch.setenv(f"CLAVAIN_DISPATCH_{key}", "stale")
+    monkeypatch.setenv("BB_THREAD_ID", "caller-thread")
+    monkeypatch.setenv("DISPATCH_SESSION_ID", "caller-session")
+    (root / "scripts" / "dispatch.sh").write_text("""
+printf '%s|%s|%s|%s|%s\\n' "${CLAVAIN_DISPATCH_PROJECT-unset}" "${CLAVAIN_DISPATCH_REPOSITORY-unset}" \
+    "${CLAVAIN_DISPATCH_PR_NUMBER-unset}" "$BB_THREAD_ID" "$DISPATCH_SESSION_ID" > "$FAKE_CALLS"
+""")
+    driver.make_real_dispatch(root, tmp_path / "ctx", tmp_path / "ledger")("prompt", "reviewer", tag)
+    assert calls.read_text().strip() == expected + "|caller-thread|caller-session"
+
+
+@pytest.mark.parametrize("receipt_class", ["denied", "quota", "oversize", "transient", "unknown", "unsupported"])
+def test_prefers_matching_receipt_class_over_stderr(rig, tmp_path, receipt_class):
+    root, _, _ = rig
+    (root / "scripts" / "dispatch.sh").write_text("""
+printf '{"dispatch_id":"%s","attempt_id":"matching","failure_class":"%s"}\\n' \
+    "$CLAVAIN_DISPATCH_ID" '""" + receipt_class + """' > "$CLAVAIN_DISPATCH_RECEIPT_FILE"
+printf '{"dispatch_id":"other","failure_class":"denied"}\\n' >> "$CLAVAIN_DISPATCH_RECEIPT_FILE"
+echo "dispatch: 'validation-opus' unavailable (quota_exhausted); trying its declared fallback" >&2
+exit 1
+""")
+    result = driver.make_real_dispatch(root, tmp_path / "ctx", tmp_path / "ledger")("prompt", "reviewer", "A")
+    assert result["attempt_id"] == "matching"
+    assert result["exit_class"] == ("quota" if receipt_class == "unsupported" else receipt_class)
+
+
+@pytest.mark.parametrize(("marker", "expires"), [
+    ("dispatch: 'validation-opus' unavailable (rate_limited); trying its declared fallback", True),
+    ("dispatch: 'validation-opus' failed with terminal class 'terminal_policy'; fallback suppressed", False),
+])
+def test_quota_expires_at_24_hours_but_denial_does_not(rig, tmp_path, monkeypatch, marker, expires):
+    monkeypatch.setenv("FAKE_STDERR", marker)
+    assert run_cli(monkeypatch, rig, tmp_path, rows(1, 1), []) == 5
+    monkeypatch.setenv("FAKE_STDERR", "Error: prompt is too long")
+    almost = core.parse_time("2026-10-25T23:59:59Z")
+    assert run_cli(monkeypatch, rig, tmp_path, rows(1, 1), [], now=almost) == 5
+    assert len(rig[2].read_text().splitlines()) == 1
+    tomorrow = core.parse_time("2026-10-26T00:00:00Z")
+    assert run_cli(monkeypatch, rig, tmp_path, rows(1, 1), [], now=tomorrow) == (4 if expires else 5)
+    assert len(rig[2].read_text().splitlines()) == (2 if expires else 1)
+
+
+def test_legacy_snapshot_key_without_separator_is_judged(tmp_path):
+    snap = core.freeze(core.load_receipts(rows(1, 1)), WEEK, NOW, code_version="test")
+    snap["population"]["frame"][0]["pr"] = "legacy"
+    run_dir = tmp_path / WEEK
+    run_dir.mkdir()
+    (run_dir / "population.json").write_text(json.dumps(snap))
+    driver.run_week(Fake().env(), rows(1, 1), tmp_path, with_calibration=False)
+    state = json.loads((run_dir / "judgments-state.json").read_text())
+    assert state["log"]
+    assert all(r["repository"] is None and r["pr_number"] is None for r in state["log"])
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_driver_signal_kills_dispatch_process_group(rig, tmp_path, sig):
+    root, _, calls = rig
+    (root / "scripts" / "dispatch.sh").write_text("""
+sleep 30 &
+echo "$$ $!" > "$FAKE_CALLS"
+wait
+""")
+    cmd = [sys.executable, "-c", """
+import pathlib, sys
+from review_loop.driver import make_real_dispatch
+root, tmp = map(pathlib.Path, sys.argv[1:])
+make_real_dispatch(root, tmp / 'ctx', tmp / 'ledger')('prompt', 'reviewer', 'A')
+""", str(root), str(tmp_path)]
+    with subprocess.Popen(cmd, env=dict(os.environ, PYTHONPATH=str(SCRIPTS))) as proc:
+        pids = []
+        try:
+            deadline = time.monotonic() + 3
+            while not calls.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            pids = [int(pid) for pid in calls.read_text().split()]
+            proc.send_signal(sig)
+            rc = proc.wait(timeout=3)
+            assert rc == 128 + sig
+            for pid in pids:
+                stat = pathlib.Path(f"/proc/{pid}/stat")
+                while stat.exists() and time.monotonic() < deadline:
+                    try:
+                        if stat.read_text().split(") ", 1)[1][0] == "Z":
+                            break  # killed, waiting for its parent to reap it
+                    except FileNotFoundError:
+                        break
+                    time.sleep(0.01)
+                else:
+                    assert not stat.exists()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            if pids:
+                try:
+                    os.killpg(pids[0], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass

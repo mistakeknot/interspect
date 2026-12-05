@@ -26,6 +26,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import threading
 import uuid
 from collections import Counter, deque
 from time import sleep
@@ -43,7 +44,12 @@ CALIBRATION_MIN_MATCH = 8
 STDERR_TAIL_BYTES = 4096
 DISPATCH_TIMEOUT_SECONDS = 1500
 RETRY_WAIT_SECONDS = 5
+QUOTA_BLOCK_TTL = dt.timedelta(hours=24)
 BLOCKING_CLASSES = {"denied", "quota"}
+FAILURE_CLASSES = BLOCKING_CLASSES | {"oversize", "transient", "unknown"}
+_REPOSITORY = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9._-]+/(?!\.{1,2}\Z)[A-Za-z0-9._-]+")
+_PROJECT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,127}")
+_PR_NUMBER = re.compile(r"[1-9][0-9]{0,15}")
 SHA_RE = re.compile(r"\b[0-9a-f]{40}\b")
 
 
@@ -178,6 +184,29 @@ def _check_quota(env: Env) -> None:
         raise Paused(why)
 
 
+def _pr_anchor(key: str) -> tuple[str | None, int | None]:
+    repository, separator, number = key.rpartition("#")
+    if not separator or not _REPOSITORY.fullmatch(repository):
+        return None, None
+    pr_number = int(number) if _PR_NUMBER.fullmatch(number) else None
+    if pr_number is not None and pr_number > 2**53 - 1:
+        pr_number = None  # largest exact integer accepted by the receipt writer
+    return repository, pr_number
+
+
+def _caller_anchor_env(tag: str) -> dict[str, str | None]:
+    # A/B tags may carry a reviewer lab suffix. S carries a receipt round.
+    # Synthetic calibration tags have no PR, even if their IDs look like one.
+    stage, _, item = tag.partition(":")
+    repository, number = _pr_anchor(item.partition(":")[0]) if stage in {"A", "B", "S"} else (None, None)
+    slug = repository.rsplit("/", 1)[-1] if repository else ""
+    return {
+        "CLAVAIN_DISPATCH_PROJECT": slug if _PROJECT.fullmatch(slug) else None,
+        "CLAVAIN_DISPATCH_REPOSITORY": repository,
+        "CLAVAIN_DISPATCH_PR_NUMBER": str(number) if number is not None else None,
+    }
+
+
 def _call_anchors(blocks: list[dict]) -> dict:
     items = [{"repository": b.get("repository"), "pr_number": b.get("pr_number"),
               "head_sha": b.get("head"), "receipt_path": b.get("receipt_path")} for b in blocks]
@@ -202,6 +231,7 @@ def _try_judge(env: Env, prompt: str, reviewer: str, tag: str, log: list[dict],
         row = dict(anchors, tag=tag, identity=identity, effort=res.get("effort"),
                    dispatch_id=res.get("dispatch_id"), attempt_id=res.get("attempt_id"),
                    exit_code=code, exit_class=exit_class, stderr_tail=res.get("stderr_tail", ""),
+                   stderr_remainder_sha256=res.get("stderr_remainder_sha256"),
                    reviewer=reviewer, same_lab=bool(identity) and core.lab_of(identity) == core.lab_of(reviewer),
                    identity_unknown=not identity)
         log.append(row)
@@ -426,9 +456,9 @@ def _run_locked(env: Env, receipt_rows: list[dict], run_dir: pathlib.Path, week:
             _save(snap_path, snap)
     frame_blocks = {}
     for pr in snap["population"]["frame"]:
-        repository, number = pr["pr"].rsplit("#", 1)
+        repository, number = _pr_anchor(pr["pr"])
         frame_blocks[pr["pr"]] = [
-            dict(block, repository=repository, pr_number=int(number) if number.isdecimal() else None,
+            dict(block, repository=repository, pr_number=number,
                  receipt_path=receipt_paths.get(pr["pr"], {}).get(str(block["round"])))
             for block in pr["blocks"]
         ]
@@ -443,7 +473,9 @@ def _run_locked(env: Env, receipt_rows: list[dict], run_dir: pathlib.Path, week:
     block_key = {"input_sha256": input_sha256, "policy_sha256": env.policy_sha256()}
     block = state.get("blocked")
     if block and all(block.get(k) == v for k, v in block_key.items()):
-        raise Blocked(block)
+        expired = block["exit_class"] == "quota" and now - core.parse_time(block["since"]) >= QUOTA_BLOCK_TTL
+        if not expired:
+            raise Blocked(block)
     if block:
         del state["blocked"]
         save()
@@ -665,7 +697,7 @@ def _ledger_attempt(ledger: pathlib.Path, dispatch_id: str) -> tuple:
         with ledger.open(encoding="utf-8", errors="replace") as stream:
             lines = deque(stream, maxlen=2000)
     except OSError:
-        return None, None, None
+        return None, None, None, None
     for line in lines:
         try:
             row = json.loads(line)
@@ -678,75 +710,120 @@ def _ledger_attempt(ledger: pathlib.Path, dispatch_id: str) -> tuple:
     ex = best.get("execution") if isinstance(best.get("execution"), dict) else {}
     model = best.get("model") or ex.get("model")
     effort = best.get("effort") or best.get("reasoning_effort") or ex.get("reasoning_effort") or ex.get("effort")
-    return model, effort, best.get("attempt_id")
+    receipt_class = best.get("failure_class")
+    return model, effort, best.get("attempt_id"), receipt_class if isinstance(receipt_class, str) else None
 
 
 def ledger_identity(ledger: pathlib.Path, dispatch_id: str) -> tuple[str | None, str | None]:
-    model, effort, _ = _ledger_attempt(ledger, dispatch_id)
+    model, effort, _, _ = _ledger_attempt(ledger, dispatch_id)
     return model, effort
 
 
-# dispatch.sh's terminal/fallback messages, round-limit exit, and the
-# provider diagnostics it mirrors via _emit_provider_stderr. A bare exit 1
-# (including a routing-audit failure) carries no classification.
-_DENIED = re.compile(
-    r"\b(?:permission[ _]denied|policy[ _](?:denied|blocked|violation)|"
-    r"terminal_policy|content_filter_refused|flagged for potentially high[- ]risk cyber activity|"
-    r"403\s+forbidden)\b|"
-    r"(?:\b(?:status(?:_code)?|code|http(?:/[\d.]+)?)[^0-9a-z]{0,15}403\b|"
-    r"blocked by dispatch\.sh safety policy|not permitted for BB role|"
-    r"routing precheck failed for role .*; refusing dispatch)",
-    re.IGNORECASE,
-)
-_QUOTA = re.compile(
-    r"\b(?:insufficient_quota|quota[ _]exhausted|usage_limit_exceeded|"
-    r"rate[ _-]limited|rate_limit_(?:error|exceeded|reached_error)|rate limit exceeded|"
-    r"rate limit reached for|Claude AI usage limit reached|429\s+too many requests)\b|"
-    r"you[’']ve hit your [^\n]{0,40}\blimit\b|"
-    r"(?:\b(?:status(?:_code)?|code|http(?:/[\d.]+)?)[^0-9a-z]{0,15}429\b|"
-    r"\berror\s+429:|upstream responded\s+429\b)",
-    re.IGNORECASE,
-)
-_OVERSIZE = re.compile(
-    r"\b(?:prompt (?:is )?too (?:long|large)|context_length_exceeded|"
-    r"prompt exceeds (?:the )?(?:maximum )?(?:context|token|size) limit)\b",
-    re.IGNORECASE,
-)
-_TRANSIENT = re.compile(
-    r"\b(?:connection (?:timed out|refused|reset)|request timed out|"
-    r"deadline exceeded|ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b",
-    re.IGNORECASE,
-)
+# Match dispatch.sh's own terminal/fallback envelopes and specific error
+# diagnostics. Generic tool stderr and bare status numbers are not evidence.
+_STDERR_MARKERS = [
+    ("denied", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' failed with (terminal class 'terminal_policy'); fallback suppressed$")),
+    ("denied", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' unavailable \((content_filter_refused)\); trying its declared fallback$")),
+    ("denied", re.compile(r"^Error: .+ (is blocked by dispatch\.sh safety policy)\. ")),
+    ("denied", re.compile(r"^Error: .+ (is not permitted for BB role) '[a-z-]+'$")),
+    ("quota", re.compile(
+        r"^dispatch: '[a-z0-9._-]+' unavailable \((quota_exhausted|rate_limited)\); trying its declared fallback$")),
+    ("quota", re.compile(
+        r"^dispatch: (quota exhausted|rate limited); retrying the same profile through the account pool before model fallback$")),
+    ("oversize", re.compile(
+        r"^((?:API )?Error: prompt (?:is )?too (?:long|large))(?=$|[:.])", re.IGNORECASE)),
+    ("transient", re.compile(
+        r"^((?:API )?Error: (?:connection (?:timed out|refused|reset)|request timed out))(?=$|[:.])",
+        re.IGNORECASE)),
+]
 
 
-def _exit_class(code: int | None, stderr: str, *, timed_out: bool) -> str | None:
+def _stderr_evidence(stderr: bytes) -> tuple[set[str], str, str | None]:
+    classes, markers = set(), []
+    remainder = hashlib.sha256()
+    omitted = False
+    for line in stderr.splitlines(keepends=True):
+        text = line.decode("utf-8", errors="replace").rstrip("\r\n")
+        retained = ""
+        for exit_class, pattern in _STDERR_MARKERS:
+            if match := pattern.match(text):
+                classes.add(exit_class)
+                # Retain only fixed-vocabulary fragments. Even a recognized
+                # error line may carry an excerpt of the prompt after it.
+                retained = match[1]
+                markers.append(retained + "\n")
+                break
+        if not retained or retained != text:
+            remainder.update(line)
+            omitted = True
+    tail = "".join(markers).encode()[-STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
+    return classes, tail, remainder.hexdigest() if omitted else None
+
+
+def _exit_class(code: int | None, receipt_class: str | None, markers: set[str], *,
+                timed_out: bool) -> str | None:
     if code == 0:
         return None
-    # An explicit refusal in stderr dominates a timeout or capacity signal.
-    if code == 25 or _DENIED.search(stderr):
+    if receipt_class in FAILURE_CLASSES:
+        return receipt_class
+    if code == 25:  # Clavain's review round-limit refusal
         return "denied"
-    if _QUOTA.search(stderr):
-        return "quota"
-    if _OVERSIZE.search(stderr):
-        return "oversize"
-    if timed_out or _TRANSIENT.search(stderr):
-        return "transient"
-    return "unknown"
+    if timed_out:
+        markers.add("transient")
+    return next((kind for kind in ("denied", "quota", "oversize", "transient") if kind in markers), "unknown")
 
 
-def _without_prompt(stderr: str, prompt: str) -> str:
-    # The dispatcher already redacts its provider mirror. Exclude verbatim
-    # prompt echoes here as well, including individually echoed input lines.
-    if prompt:
-        stderr = stderr.replace(prompt, "<prompt omitted>")
-    prompt_lines = {line.strip() for line in prompt.splitlines() if line.strip()}
-    return "".join("<prompt line omitted>\n" if line.strip() in prompt_lines else line
-                   for line in stderr.splitlines(keepends=True))
+def _kill_dispatch_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_dispatch(cmd: list[str], env: dict[str, str]) -> tuple[int | None, bytes, bool]:
+    proc = None
+    interrupted = None
+    handlers = {}
+    timed_out = False
+
+    def stop(signum, _frame):
+        nonlocal interrupted
+        interrupted = signum
+        if proc is not None:
+            _kill_dispatch_group(proc)
+
+    # A file keeps a detached descendant's stderr open without trapping us
+    # waiting for pipe EOF after the dispatch process group has been killed.
+    with tempfile.TemporaryFile() as stderr:
+        try:
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    handlers[signum] = signal.signal(signum, stop)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=stderr, env=env, start_new_session=True)
+            if interrupted is not None:
+                _kill_dispatch_group(proc)
+            try:
+                code = proc.wait(timeout=DISPATCH_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_dispatch_group(proc)
+                proc.wait()
+                code = None
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
+            if interrupted is not None:
+                raise SystemExit(128 + interrupted)
+        stderr.seek(0)
+        return code, stderr.read(), timed_out
 
 
 def make_real_dispatch(selected_root: pathlib.Path, decision_context: pathlib.Path,
                        ledger: pathlib.Path) -> Callable[[str, str, str], dict]:
-    def dispatch(prompt: str, reviewer: str, _tag: str) -> dict:
+    def dispatch(prompt: str, reviewer: str, tag: str) -> dict:
         did = str(uuid.uuid4())
         with tempfile.TemporaryDirectory(prefix="review-loop-judge-") as tmp:
             work = pathlib.Path(tmp) / "work"  # fresh and empty for every call
@@ -757,31 +834,23 @@ def make_real_dispatch(selected_root: pathlib.Path, decision_context: pathlib.Pa
                        CLAVAIN_ROUTING_POLICY=str(selected_root / "config" / "routing.yaml"),
                        CLAVAIN_DECISION_CONTEXT=str(decision_context), CLAVAIN_DISPATCH_ID=did,
                        CLAVAIN_DISPATCH_RECEIPT_FILE=str(ledger))
+            for key, value in _caller_anchor_env(tag).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
             cmd = ["bash", str(selected_root / "scripts" / "dispatch.sh"), "--role", JUDGE_ROLE,
                    "--producer-identity", reviewer, "-C", str(work), "-s", "read-only",
                    "-o", str(of), "--prompt-file", str(pf)]
-            code, timed_out = None, False
             try:
-                with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.PIPE, env=env, start_new_session=True) as proc:
-                    try:
-                        _, stderr = proc.communicate(timeout=DISPATCH_TIMEOUT_SECONDS)
-                        code = proc.returncode
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
-                        # Stop the dispatcher and its children before a caller can retry.
-                        try:
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
-                        _, stderr = proc.communicate()
+                code, stderr, timed_out = _run_dispatch(cmd, env)
             except OSError as exc:
-                stderr = f"cannot launch dispatcher: {exc.strerror}".encode()
+                code, stderr, timed_out = None, f"cannot launch dispatcher: {exc.strerror}".encode(), False
             text = of.read_text(errors="replace") if code == 0 and of.exists() else ""
-        diagnostic = _without_prompt(stderr.decode("utf-8", errors="replace"), prompt)
-        tail = diagnostic.encode()[-STDERR_TAIL_BYTES:].decode("utf-8", errors="ignore")
-        identity, effort, attempt_id = _ledger_attempt(ledger, did)
+        markers, tail, remainder_sha = _stderr_evidence(stderr)
+        identity, effort, attempt_id, receipt_class = _ledger_attempt(ledger, did)
         return {"text": text, "identity": identity, "effort": effort, "dispatch_id": did,
                 "attempt_id": attempt_id, "exit_code": code, "stderr_tail": tail,
-                "exit_class": _exit_class(code, diagnostic, timed_out=timed_out)}
+                "stderr_remainder_sha256": remainder_sha,
+                "exit_class": _exit_class(code, receipt_class, markers, timed_out=timed_out)}
     return dispatch
