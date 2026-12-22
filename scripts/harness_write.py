@@ -42,7 +42,17 @@ import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from project_root import (  # noqa: E402
+    ProjectRootError,
+    default_db_path as _default_db_path,
+    resolve_project_root,
+)
 
 KINDS = ("memory", "prompt", "skill", "subagent")
 SCOPES = ("local", "global")
@@ -83,17 +93,23 @@ def db_path() -> Path:
     override = os.environ.get("INTERSPECT_DB")
     if override:
         return Path(override)
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    path = Path(root)
-    while path != path.parent:
-        if (path / ".clavain").is_dir() or (path / ".git").exists():
-            return path / ".clavain" / "interspect" / "interspect.db"
-        path = path.parent
-    return Path.cwd() / ".clavain" / "interspect" / "interspect.db"
+    return _default_db_path(resolve_project_root())
 
 
-def connect() -> sqlite3.Connection:
+def _missing_table(exc: sqlite3.OperationalError) -> bool:
+    """A database without the ledger table has no writes; any other error is real."""
+    return "no such table: harness_writes" in str(exc)
+
+
+def connect(*, readonly: bool = False) -> sqlite3.Connection | None:
     path = db_path()
+    if readonly:
+        if not path.exists():
+            return None
+        uri = f"file:{quote(str(path), safe='/')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
     conn.row_factory = sqlite3.Row
@@ -179,6 +195,16 @@ def cmd_write(args: argparse.Namespace) -> int:
         print("refused: provide --content or --content-file", file=sys.stderr)
         return 2
 
+    # Resolve DB and project root before touching any target file.
+    db_path()
+    if args.project:
+        project = args.project
+    else:
+        try:
+            project = str(resolve_project_root())
+        except ProjectRootError:
+            project = ""
+
     path = Path(args.path) if args.path else target_path(args.scope, args.kind, args.name, args.session)
     prior_existed = path.exists()
     prior_content = path.read_text() if prior_existed else None
@@ -187,22 +213,26 @@ def cmd_write(args: argparse.Namespace) -> int:
     write_id = make_id(args.kind, args.name, ts)
     row = {
         "id": write_id, "ts": ts, "scope": args.scope, "session_id": args.session,
-        "project": args.project or os.getcwd(), "kind": args.kind, "name": args.name,
+        "project": project, "kind": args.kind, "name": args.name,
         "path": str(path), "action": args.action, "content": content,
         "prior_content": prior_content, "prior_existed": int(prior_existed),
         "evidence": evidence, "expected_outcome": expected,
     }
 
     conn = connect()
-    with conn:
-        conn.execute(
-            "INSERT INTO harness_writes (id,ts,scope,session_id,project,kind,name,path,action,"
-            "content,prior_content,prior_existed,evidence,expected_outcome) "
-            "VALUES (:id,:ts,:scope,:session_id,:project,:kind,:name,:path,:action,"
-            ":content,:prior_content,:prior_existed,:evidence,:expected_outcome)",
-            row,
-        )
-        record_evidence_row(conn, row)
+    assert conn is not None
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO harness_writes (id,ts,scope,session_id,project,kind,name,path,action,"
+                "content,prior_content,prior_existed,evidence,expected_outcome) "
+                "VALUES (:id,:ts,:scope,:session_id,:project,:kind,:name,:path,:action,"
+                ":content,:prior_content,:prior_existed,:evidence,:expected_outcome)",
+                row,
+            )
+            record_evidence_row(conn, row)
+    finally:
+        conn.close()
 
     if args.action == "delete":
         if prior_existed:
@@ -216,14 +246,23 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 
 def cmd_list(args: argparse.Namespace) -> int:
-    conn = connect()
-    query = "SELECT * FROM harness_writes WHERE 1=1"
-    params: list = []
-    for field, value in (("scope", args.scope), ("session_id", args.session), ("status", args.status), ("kind", args.kind)):
-        if value:
-            query += f" AND {field} = ?"
-            params.append(value)
-    rows = conn.execute(query + " ORDER BY ts DESC LIMIT ?", (*params, args.limit)).fetchall()
+    conn = connect(readonly=True)
+    rows: list = []
+    if conn is not None:
+        try:
+            query = "SELECT * FROM harness_writes WHERE 1=1"
+            params: list = []
+            for field, value in (("scope", args.scope), ("session_id", args.session), ("status", args.status), ("kind", args.kind)):
+                if value:
+                    query += f" AND {field} = ?"
+                    params.append(value)
+            rows = conn.execute(query + " ORDER BY ts DESC LIMIT ?", (*params, args.limit)).fetchall()
+        except sqlite3.OperationalError as exc:
+            if not _missing_table(exc):
+                raise
+            rows = []
+        finally:
+            conn.close()
     if args.json:
         print(json.dumps([dict(r) for r in rows], indent=2))
         return 0
@@ -238,8 +277,17 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_show(args: argparse.Namespace) -> int:
-    conn = connect()
-    row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
+    conn = connect(readonly=True)
+    row = None
+    if conn is not None:
+        try:
+            row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
+        except sqlite3.OperationalError as exc:
+            if not _missing_table(exc):
+                raise
+            row = None
+        finally:
+            conn.close()
     if row is None:
         print(f"no such write: {args.id}", file=sys.stderr)
         return 1
@@ -248,73 +296,87 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
-    conn = connect()
-    row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
-    if row is None:
+    if not db_path().exists():
         print(f"no such write: {args.id}", file=sys.stderr)
         return 1
-    if row["status"] != "active":
-        print(f"already rolled back: {args.id}", file=sys.stderr)
-        return 1
+    conn = connect()
+    assert conn is not None
+    try:
+        row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
+        if row is None:
+            print(f"no such write: {args.id}", file=sys.stderr)
+            return 1
+        if row["status"] != "active":
+            print(f"already rolled back: {args.id}", file=sys.stderr)
+            return 1
 
-    path = Path(row["path"])
-    if row["prior_existed"]:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(row["prior_content"] or "")
-        restored = "restored prior content"
-    else:
-        # The write created this file, so rollback removes it rather than
-        # leaving an empty artifact behind.
-        if path.exists():
-            path.unlink()
-        restored = "removed created file"
+        path = Path(row["path"])
+        if row["prior_existed"]:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(row["prior_content"] or "")
+            restored = "restored prior content"
+        else:
+            # The write created this file, so rollback removes it rather than
+            # leaving an empty artifact behind.
+            if path.exists():
+                path.unlink()
+            restored = "removed created file"
 
-    with conn:
-        conn.execute(
-            "UPDATE harness_writes SET status = 'rolled_back', rolled_back_at = ? WHERE id = ?",
-            (now_iso(), args.id),
-        )
+        with conn:
+            conn.execute(
+                "UPDATE harness_writes SET status = 'rolled_back', rolled_back_at = ? WHERE id = ?",
+                (now_iso(), args.id),
+            )
+    finally:
+        conn.close()
     print(f"rolled back {args.id}: {restored} at {path}")
     return 0
 
 
 def cmd_promote(args: argparse.Namespace) -> int:
     """Promote a local write to global — the only path from session to shared."""
-    conn = connect()
-    row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
-    if row is None:
+    if not db_path().exists():
         print(f"no such write: {args.id}", file=sys.stderr)
         return 1
-    if row["scope"] != "local":
-        print(f"not a local write: {args.id}", file=sys.stderr)
-        return 1
-    if row["status"] != "active":
-        print(f"cannot promote a rolled-back write: {args.id}", file=sys.stderr)
-        return 1
+    conn = connect()
+    assert conn is not None
+    try:
+        row = conn.execute("SELECT * FROM harness_writes WHERE id = ?", (args.id,)).fetchone()
+        if row is None:
+            print(f"no such write: {args.id}", file=sys.stderr)
+            return 1
+        if row["scope"] != "local":
+            print(f"not a local write: {args.id}", file=sys.stderr)
+            return 1
+        if row["status"] != "active":
+            print(f"cannot promote a rolled-back write: {args.id}", file=sys.stderr)
+            return 1
 
-    ts = now_iso()
-    new_id = make_id(row["kind"], row["name"], ts)
-    path = target_path("global", row["kind"], row["name"], None)
-    prior_existed = path.exists()
-    prior_content = path.read_text() if prior_existed else None
+        ts = now_iso()
+        new_id = make_id(row["kind"], row["name"], ts)
+        path = target_path("global", row["kind"], row["name"], None)
+        prior_existed = path.exists()
+        prior_content = path.read_text() if prior_existed else None
 
-    new_row = {
-        "id": new_id, "ts": ts, "scope": "global", "session_id": row["session_id"],
-        "project": row["project"], "kind": row["kind"], "name": row["name"],
-        "path": str(path), "action": "update" if prior_existed else "create",
-        "content": row["content"], "prior_content": prior_content,
-        "prior_existed": int(prior_existed), "evidence": row["evidence"],
-        "expected_outcome": row["expected_outcome"],
-    }
-    with conn:
-        conn.execute(
-            "INSERT INTO harness_writes (id,ts,scope,session_id,project,kind,name,path,action,"
-            "content,prior_content,prior_existed,evidence,expected_outcome,promoted_from) "
-            "VALUES (:id,:ts,:scope,:session_id,:project,:kind,:name,:path,:action,"
-            ":content,:prior_content,:prior_existed,:evidence,:expected_outcome,:promoted_from)",
-            {**new_row, "promoted_from": row["id"]},
-        )
-        record_evidence_row(conn, new_row)
+        new_row = {
+            "id": new_id, "ts": ts, "scope": "global", "session_id": row["session_id"],
+            "project": row["project"], "kind": row["kind"], "name": row["name"],
+            "path": str(path), "action": "update" if prior_existed else "create",
+            "content": row["content"], "prior_content": prior_content,
+            "prior_existed": int(prior_existed), "evidence": row["evidence"],
+            "expected_outcome": row["expected_outcome"],
+        }
+        with conn:
+            conn.execute(
+                "INSERT INTO harness_writes (id,ts,scope,session_id,project,kind,name,path,action,"
+                "content,prior_content,prior_existed,evidence,expected_outcome,promoted_from) "
+                "VALUES (:id,:ts,:scope,:session_id,:project,:kind,:name,:path,:action,"
+                ":content,:prior_content,:prior_existed,:evidence,:expected_outcome,:promoted_from)",
+                {**new_row, "promoted_from": row["id"]},
+            )
+            record_evidence_row(conn, new_row)
+    finally:
+        conn.close()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(row["content"] or "")
     print(f"{new_id}  promoted {args.id} local -> global at {path}")
@@ -361,7 +423,11 @@ def main() -> int:
     p.set_defaults(func=cmd_promote)
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ProjectRootError as exc:
+        print(f"harness_write: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

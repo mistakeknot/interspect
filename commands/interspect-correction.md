@@ -119,8 +119,12 @@ Only after the local write above succeeds, also write to the Intercore kernel's 
 
 ```bash
 # Optional kernel replication after local success; never replicate a rejected request.
-if command -v ic &>/dev/null; then
-    PROJECT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    [[ -n "$INTERSPECT_LIB" && -f "$INTERSPECT_LIB" ]] && source "$INTERSPECT_LIB"
+fi
+if command -v ic &>/dev/null && declare -F _interspect_project_root >/dev/null 2>&1 && PROJECT_ROOT=$(_interspect_project_root); then
     RUN_ID=$(ic run current --project="$PROJECT_ROOT" 2>/dev/null) || RUN_ID=""
     ic interspect record \
         --agent="$AGENT_NAME" \
@@ -139,7 +143,16 @@ fi
 After inserting, query the total count for this agent:
 
 ```bash
-DB=$(_interspect_db_path)
+if ! declare -F _interspect_db_path >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+DB=$(_interspect_db_path) || exit 1
 COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source = '${AGENT_NAME//\'/\'\'}';")
 ```
 

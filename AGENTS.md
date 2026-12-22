@@ -137,9 +137,21 @@ PYTHONPATH=scripts python3 -m learning_loop --help
 
 ## Project root
 
-`_interspect_project_root` is the only rule for finding the project:
-`CLAUDE_PROJECT_DIR` if set, otherwise the git root. It never uses the current
-directory and refuses `/` and shared temp directories. Callers must handle failure.
+One rule resolves the project root across hooks, commands, and standalone Python
+scripts (`_interspect_project_root` in `hooks/lib-interspect.sh`,
+`resolve_project_root` in `scripts/project_root.py`):
+`CLAUDE_PROJECT_DIR` if set, otherwise the git repository root. It never walks
+ancestor `.clavain` directories, never falls back to the current working
+directory, and refuses `/`, shared temp directories (`/tmp`, `/var/tmp`,
+`/private/tmp`, `/private/var/tmp`, `/dev/shm`), symlinks to them, and
+non-directories. Git facts (project name, commit SHA, branch, diffs) are read
+from the selected root via `git -C`, never from CWD, and callers must handle
+failure without constructing paths such as `/.clavain/...`.
+
+Explicit overrides keep their documented behavior: `INTERSPECT_PRIVATE_DB`
+redirects hook/library evidence storage, `INTERSPECT_DB` overrides the ledger
+path in `scripts/harness_write.py`, `--db`/`--repo-root` override standalone
+scripts, and `scripts/learning_loop/` uses its own state store outside `.clavain`.
 
 ## Core Library
 

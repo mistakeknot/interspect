@@ -105,24 +105,86 @@ PRIVATE_DB
     echo "${root}/.clavain/interspect/interspect.db"
 }
 
+# Returns 0 if the candidate path is empty, non-directory, or a refused root
+# (/, shared temporary directories, or symlinks to them). Pure bash so callers
+# without external utilities on PATH still work.
+_interspect_is_refused_root() {
+    local raw="${1:-}" resolved=""
+    # Empty or whitespace-only paths are never valid roots.
+    [[ -n "${raw//[[:space:]]/}" ]] || return 0
+    # Existing non-directories (regular files, sockets, FIFOs) cannot be roots.
+    [[ ! -e "$raw" || -d "$raw" ]] || return 0
+
+    local trimmed="$raw"
+    while [[ "$trimmed" == */ && "$trimmed" != "/" ]]; do
+        trimmed="${trimmed%/}"
+    done
+
+    if resolved=$(cd -- "$trimmed" 2>/dev/null && pwd -P); then
+        :
+    else
+        resolved="$trimmed"
+        while [[ "$resolved" == //* ]]; do
+            resolved="${resolved#/}"
+        done
+        while [[ "$resolved" == */ && "$resolved" != "/" ]]; do
+            resolved="${resolved%/}"
+        done
+    fi
+
+    case "$resolved" in
+        ""|"/"|"/tmp"|"/var/tmp"|"/private/tmp"|"/private/var/tmp"|"/dev/shm") return 0 ;;
+    esac
+    return 1
+}
+
 # Returns the project root: CLAUDE_PROJECT_DIR, else the git root. Fails when there
 # is neither, or when it is a shared temp root or /, so that nothing falls back to
 # the CWD. Every reader and writer of project files uses this one rule.
 _interspect_project_root() {
-    local root="${CLAUDE_PROJECT_DIR:-}" resolved=""
-    [[ -n "$root" ]] || root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-    # `cd ""` succeeds and stays put, so an empty root must stop here.
-    [[ -n "$root" ]] || return 1
-    resolved=$(cd -- "$root" 2>/dev/null && pwd -P) || resolved="${root%/}"
-    case "$resolved" in
-        ""|"/"|"/tmp"|"/var/tmp"|"/private/tmp"|"/private/var/tmp"|"/dev/shm") return 1 ;;
-    esac
-    echo "$root"
+    local root="${CLAUDE_PROJECT_DIR:-}"
+    if [[ -z "$root" ]]; then
+        root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+    fi
+    _interspect_is_refused_root "$root" && return 1
+    while [[ "$root" == */ && "$root" != "/" ]]; do
+        root="${root%/}"
+    done
+    printf '%s\n' "$root"
 }
 
-# Returns the project name (basename of repo root).
+# Returns the git repository root containing the selected project root.
+# Refuses git repositories rooted at / or shared temp dirs (e.g. /tmp/.git).
+_interspect_project_git_root() {
+    local root="${1:-}" git_root=""
+    if [[ -z "$root" ]]; then
+        root=$(_interspect_project_root) || return 1
+    fi
+    [[ -d "$root" ]] || return 1
+    git_root=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || return 1
+    _interspect_is_refused_root "$git_root" && return 1
+    printf '%s\n' "$git_root"
+}
+
+# Returns the short HEAD commit SHA for the selected project root, never CWD.
+_interspect_project_commit_short() {
+    local git_root=""
+    git_root=$(_interspect_project_git_root "${1:-}") || return 1
+    git -C "$git_root" rev-parse --short HEAD 2>/dev/null
+}
+
+# Returns the current branch name for the selected project root, never CWD.
+_interspect_project_branch() {
+    local git_root=""
+    git_root=$(_interspect_project_git_root "${1:-}") || return 1
+    git -C "$git_root" rev-parse --abbrev-ref HEAD 2>/dev/null
+}
+
+# Returns the project name (basename of the selected project root; never falls back to pwd).
 _interspect_project_name() {
-    basename "$(_interspect_project_root || pwd)"
+    local root=""
+    root=$(_interspect_project_root) || return 1
+    printf '%s\n' "${root##*/}"
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -1301,19 +1363,18 @@ _interspect_apply_override_locked() {
     fi
     mv "$tmpfile" "$fullpath"
 
-    # 8. Git add + commit (using -F for commit message — no injection)
-    cd "$root"
-    git add "$filepath"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # 8. Git add + commit (using git -C and -F for commit message — no cwd side effect or injection)
+    git -C "$root" add "$filepath"
+    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: unstage THEN restore working tree
-        git reset HEAD -- "$filepath" 2>/dev/null || true
-        git restore "$filepath" 2>/dev/null || git checkout -- "$filepath" 2>/dev/null || true
+        git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        git -C "$root" restore "$filepath" 2>/dev/null || git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Override not applied." >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git rev-parse HEAD)
+    commit_sha=$(git -C "$root" rev-parse HEAD)
 
     # 9. DB inserts INSIDE flock (atomicity with git commit)
     escaped_reason=$(_interspect_sql_escape "$reason")
@@ -1814,13 +1875,12 @@ _interspect_revert_override_locked() {
     updated=$(echo "$current" | jq --arg agent "$agent" 'del(.overrides[] | select(.agent == $agent))')
     echo "$updated" | jq '.' > "$fullpath"
 
-    # Git add + commit
-    cd "$root"
-    git add "$filepath"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # Git add + commit (use git -C to avoid cwd side-effect)
+    git -C "$root" add "$filepath"
+    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: unstage + restore
-        git reset HEAD -- "$filepath" 2>/dev/null || true
-        git restore "$filepath" 2>/dev/null || git checkout -- "$filepath" 2>/dev/null || true
+        git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        git -C "$root" restore "$filepath" 2>/dev/null || git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Revert not applied." >&2
         return 1
     fi
@@ -3023,8 +3083,11 @@ _interspect_gate_insert() {
     if [[ "$hours" -gt 0 ]] 2>/dev/null; then
         quarantine=$(( $(date +%s) + hours * 3600 ))
     fi
+    local project="" commit_sha=""
+    project=$(_interspect_project_name 2>/dev/null) || project=""
+    commit_sha=$(_interspect_project_commit_short 2>/dev/null) || commit_sha=""
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" insert "$db" "$diagnostic" \
-        "$(_interspect_project_name)" "$(git rev-parse --short HEAD 2>/dev/null || true)" "$quarantine"
+        "$project" "$commit_sha" "$quarantine"
 }
 
 # Insert an evidence row with sanitization.
@@ -3107,15 +3170,15 @@ _interspect_insert_evidence() {
     # Extra secret pass on context_json — most likely to carry leaked credentials
     context_json=$(_interspect_redact_secrets "$context_json")
 
-    # Get sequence number and project
+    # Get sequence number and project (from selected root, never CWD)
     local seq
     seq=$(_interspect_next_seq "$session_id")
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project=""
     local ts
     ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    local source_version
-    source_version=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+    local source_version=""
+    source_version=$(_interspect_project_commit_short 2>/dev/null) || source_version=""
 
     # Quarantine: evidence is excluded from routing queries until this epoch.
     # INTERSPECT_QUARANTINE_HOURS=0 disables quarantine (all evidence immediate).
@@ -3202,9 +3265,11 @@ _interspect_classify_session_source() {
         fi
     fi
 
-    # Check git diff for interspect file changes (unstaged + staged + last commit)
-    local changed_files
-    changed_files=$({ git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only 2>/dev/null; git diff --name-only HEAD~1 HEAD 2>/dev/null; } | sort -u) || changed_files=""
+    # Check git diff for interspect file changes in the selected project root (never CWD)
+    local git_root="" changed_files=""
+    if git_root=$(_interspect_project_git_root 2>/dev/null); then
+        changed_files=$({ git -C "$git_root" diff --name-only HEAD 2>/dev/null || true; git -C "$git_root" diff --cached --name-only 2>/dev/null || true; git -C "$git_root" diff --name-only HEAD~1 HEAD 2>/dev/null || true; } | sort -u) || changed_files=""
+    fi
     if echo "$changed_files" | grep -q 'interverse/interspect/' 2>/dev/null; then
         echo "self-building"
         return 0
@@ -3549,9 +3614,14 @@ _interspect_verdict_file_digest() {
 # Sweep unrecorded verdict files from quality-gates runs.
 # Called by SessionStart hook to catch verdicts the previous session didn't record.
 # Idempotent: tracks recorded verdicts via marker files in the verdicts directory.
-# Args: $1=verdicts_dir (default: .clavain/verdicts), $2=session_id
+# Args: $1=verdicts_dir (default: <project-root>/.clavain/verdicts), $2=session_id
 _interspect_sweep_verdicts() {
-    local verdicts_dir="${1:-.clavain/verdicts}"
+    local verdicts_dir="${1:-}"
+    if [[ -z "$verdicts_dir" ]]; then
+        local root=""
+        root=$(_interspect_project_root) || return 0
+        verdicts_dir="${root}/.clavain/verdicts"
+    fi
     local session_id="${2:-$(cat /tmp/interstat-session-id 2>/dev/null || echo "sweep")}"
 
     [[ -d "$verdicts_dir" ]] || return 0
@@ -3893,8 +3963,7 @@ _interspect_auto_calibrate() {
     if [[ "$_decomp_count" -ge 30 ]] 2>/dev/null; then
         local _db _project_root _clavain_script _clavain_config
         _db=$(_interspect_db_path 2>/dev/null) || return 0
-        # DB path is <root>/.clavain/interspect/interspect.db — project root is 3 dirs up
-        _project_root=$(dirname "$(dirname "$(dirname "$_db")")")
+        _project_root=$(_interspect_project_root 2>/dev/null) || return 0
         _clavain_script="${_project_root}/os/Clavain/scripts/calibrate-decomposition.py"
         _clavain_config="${_project_root}/os/Clavain/config/decomposition-calibration.yaml"
         if [[ -f "$_clavain_script" && -f "$_clavain_config" ]]; then
@@ -4376,19 +4445,18 @@ _interspect_write_overlay_locked() {
 
     mv "$tmpfile" "$fullpath"
 
-    # Git add + commit
-    cd "$root"
-    git add "$rel_path"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # Git add + commit (use git -C to avoid cwd side-effect)
+    git -C "$root" add "$rel_path"
+    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: remove file + unstage (F11)
         rm -f "$fullpath"
-        git reset HEAD -- "$rel_path" 2>/dev/null || true
+        git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
         echo "ERROR: Git commit failed. Overlay not applied." >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git rev-parse HEAD)
+    commit_sha=$(git -C "$root" rev-parse HEAD)
 
     # DB inserts INSIDE flock (atomicity with git commit)
     local escaped_agent escaped_overlay_id
@@ -4515,12 +4583,11 @@ _interspect_disable_overlay_locked() {
 
     mv "$tmpfile" "$fullpath"
 
-    cd "$root"
-    git add "$rel_path"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    git -C "$root" add "$rel_path"
+    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: restore file from git (F11)
-        git reset HEAD -- "$rel_path" 2>/dev/null || true
-        git restore "$rel_path" 2>/dev/null || git checkout -- "$rel_path" 2>/dev/null || true
+        git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
+        git -C "$root" restore "$rel_path" 2>/dev/null || git -C "$root" checkout -- "$rel_path" 2>/dev/null || true
         echo "ERROR: Git commit failed. Overlay not disabled." >&2
         return 1
     fi
@@ -4739,8 +4806,8 @@ _interspect_cross_project_report() {
     local current_db
     current_db=$(_interspect_db_path 2>/dev/null) || current_db=""
     if [[ -n "$current_db" && -f "$current_db" ]]; then
-        local current_project
-        current_project=$(_interspect_project_name)
+        local current_project=""
+        current_project=$(_interspect_project_name 2>/dev/null) || current_project=""
         local current_agents
         current_agents=$(sqlite3 "$current_db" "
             SELECT json_group_array(json_object(
@@ -4842,16 +4909,17 @@ _interspect_generate_overlay() {
 
     # Detect project type
     local project_type=""
-    local root
-    root=$(_interspect_project_root) || root=/nonexistent
-    if [[ -f "${root}/go.mod" ]]; then project_type="Go"
-    elif [[ -f "${root}/package.json" ]]; then project_type="TypeScript/JavaScript"
-    elif [[ -f "${root}/pyproject.toml" || -f "${root}/setup.py" ]]; then project_type="Python"
-    elif [[ -f "${root}/Cargo.toml" ]]; then project_type="Rust"
+    local root=""
+    if root=$(_interspect_project_root); then
+        if [[ -f "${root}/go.mod" ]]; then project_type="Go"
+        elif [[ -f "${root}/package.json" ]]; then project_type="TypeScript/JavaScript"
+        elif [[ -f "${root}/pyproject.toml" || -f "${root}/setup.py" ]]; then project_type="Python"
+        elif [[ -f "${root}/Cargo.toml" ]]; then project_type="Rust"
+        fi
     fi
 
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project="unknown"
 
     # Generate overlay content
     local content=""
@@ -4939,8 +5007,8 @@ _interspect_generate_tool_remediation() {
           AND $(_interspect_eligible_sql);
     " 2>/dev/null) || total="0"
 
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project="unknown"
 
     # Build remediation suggestions per pattern type.
     # Each branch produces a prescriptive rule the user can paste into CLAUDE.md.
@@ -5299,9 +5367,10 @@ _interspect_load_skill_autonomy_policy() {
     [[ -n "${_INTERSPECT_SKILL_POLICY_LOADED:-}" ]] && return 0
     _INTERSPECT_SKILL_POLICY_LOADED=1
 
-    local root
-    root=$(_interspect_project_root) || root=/nonexistent
-    local policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
+    local root="" policy=""
+    if root=$(_interspect_project_root); then
+        policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
+    fi
 
     _INTERSPECT_SKILL_AUTO_APPLY="$_INTERSPECT_SKILL_AUTO_APPLY_DEFAULT"
     _INTERSPECT_SKILL_PROPOSE_ONLY="$_INTERSPECT_SKILL_PROPOSE_ONLY_DEFAULT"

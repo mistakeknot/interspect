@@ -58,10 +58,10 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    default_db_path,
-    find_repo_root,
+    ProjectRootError,
     log,
     pending_evidence,
+    resolve_db_and_root,
     write_signal,
 )
 
@@ -128,7 +128,7 @@ def load_beads(beads_path: Path) -> list[Bead]:
 # ─── .beads path resolution ──────────────────────────────────────────────────
 
 
-def resolve_beads_path(project: str, repo_root: Path) -> Path | None:
+def resolve_beads_path(project: str, repo_root: Path | None) -> Path | None:
     """Find a project's .beads/issues.jsonl.
 
     The evidence ``project`` is a repo path string. Try it first, then the
@@ -138,7 +138,8 @@ def resolve_beads_path(project: str, repo_root: Path) -> Path | None:
     candidates: list[Path] = []
     if project:
         candidates.append(Path(os.path.expanduser(project)) / ".beads" / "issues.jsonl")
-    candidates.append(repo_root / ".beads" / "issues.jsonl")
+    if repo_root is not None:
+        candidates.append(repo_root / ".beads" / "issues.jsonl")
     for c in candidates:
         if c.is_file():
             return c
@@ -208,7 +209,7 @@ def score_bead(
 
 def collect(
     conn: sqlite3.Connection,
-    repo_root: Path,
+    repo_root: Path | None,
     *,
     dry_run: bool,
     limit: int | None,
@@ -272,7 +273,7 @@ def main() -> int:
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
     ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     ap.add_argument("--window-days", type=int, default=7, help="Close window after invocation")
     ap.add_argument(
         "--tie-window-s",
@@ -282,8 +283,13 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    try:
+        db_path, repo_root = resolve_db_and_root(
+            args.db, args.repo_root, need_root_with_db=True
+        )
+    except ProjectRootError as exc:
+        log(f"collect_bead_close: {exc}")
+        return 1
     if not db_path.exists():
         log(f"collect_bead_close: DB not found at {db_path}")
         return 1

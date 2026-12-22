@@ -18,29 +18,46 @@ identically.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import NamedTuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from interspect_gate import eligible_sql
+from project_root import ProjectRootError, default_db_path, resolve_project_root
 
 
-# ─── Repo-root / DB discovery (mirrors ingest-skill-audit.py) ────────────────
+# ─── Repo-root / DB discovery (shared project_root rule) ─────────────────────
 
 
-def find_repo_root(start: Path) -> Path:
-    p = start.resolve()
-    while p != p.parent:
-        if (p / ".clavain").exists() or (p / ".git").exists():
-            return p
-        p = p.parent
-    return start.resolve()
+def find_repo_root(start: Path | None = None) -> Path:
+    return resolve_project_root(start)
 
 
-def default_db_path(repo_root: Path) -> Path:
-    return repo_root / ".clavain" / "interspect" / "interspect.db"
+def resolve_db_and_root(
+    db_arg: str | None,
+    repo_root_arg: str | None,
+    *,
+    need_root_with_db: bool = False,
+) -> tuple[Path, Path | None]:
+    """Resolve DB path and optional project root without CWD or ancestor .clavain fallback."""
+    if db_arg:
+        db_path = Path(os.path.expanduser(db_arg))
+        repo_root: Path | None = None
+        if repo_root_arg is not None:
+            repo_root = resolve_project_root(repo_root_arg)
+        elif need_root_with_db:
+            try:
+                repo_root = resolve_project_root()
+            except ProjectRootError:
+                repo_root = None
+        return db_path, repo_root
+    repo_root = resolve_project_root(repo_root_arg)
+    return default_db_path(repo_root), repo_root
 
 
 # ─── Pending skill evidence ──────────────────────────────────────────────────

@@ -43,11 +43,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    default_db_path,
+    ProjectRootError,
     eligible_sql,
-    find_repo_root,
     log,
     pending_evidence,
+    resolve_db_and_root,
     write_signal,
 )
 
@@ -389,13 +389,16 @@ def main() -> int:
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
     ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     ap.add_argument("--window-days", type=int, default=7, help="Baseline cohort ± window")
     ap.add_argument("--min-cohort", type=int, default=3, help="Min comparable sessions")
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    try:
+        db_path, _ = resolve_db_and_root(args.db, args.repo_root)
+    except ProjectRootError as exc:
+        log(f"collect_tokens: {exc}")
+        return 1
     if not db_path.exists():
         log(f"collect_tokens: DB not found at {db_path}")
         return 1

@@ -49,20 +49,16 @@ from pathlib import Path
 from typing import Iterator, NamedTuple
 
 
-# ─── Repo-root / DB discovery (mirrors calibrate-audit.py) ───────────────────
+# ─── Repo-root / DB discovery (shared project_root rule) ─────────────────────
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from project_root import ProjectRootError, default_db_path, resolve_project_root
 
 
-def find_repo_root(start: Path) -> Path:
-    p = start.resolve()
-    while p != p.parent:
-        if (p / ".clavain").exists() or (p / ".git").exists():
-            return p
-        p = p.parent
-    return start.resolve()
-
-
-def default_db_path(repo_root: Path) -> Path:
-    return repo_root / ".clavain" / "interspect" / "interspect.db"
+def find_repo_root(start: Path | None = None) -> Path:
+    return resolve_project_root(start)
 
 
 # ─── Normalized record ───────────────────────────────────────────────────────
@@ -471,11 +467,18 @@ def main() -> int:
         help="Backfill lower bound: ISO8601 or duration (e.g. 30d, 12h)",
     )
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    if args.db:
+        db_path = Path(os.path.expanduser(args.db))
+    else:
+        try:
+            repo_root = resolve_project_root(args.repo_root)
+        except ProjectRootError as exc:
+            print(f"ingest-skill-audit: {exc}", file=sys.stderr)
+            return 1
+        db_path = default_db_path(repo_root)
 
     if not db_path.exists():
         print(
