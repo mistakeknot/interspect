@@ -45,7 +45,7 @@ _INTERSPECT_LOW_CONFIDENCE_SENTINEL=4102444800
 # ─── Path helpers ────────────────────────────────────────────────────────────
 
 # Returns the path to the Interspect SQLite database.
-# Priority: explicit $INTERSPECT_PRIVATE_DB > $CLAUDE_PROJECT_DIR > git root > CWD > fail
+# Priority: explicit $INTERSPECT_PRIVATE_DB > $CLAUDE_PROJECT_DIR > git root > fail (never the CWD)
 # The hook CWD may be the plugin install dir, where git root resolves to the
 # plugin repo — not the project. $CLAUDE_PROJECT_DIR is the reliable source.
 _interspect_db_path() {
@@ -95,24 +95,9 @@ PRIVATE_DB
         return $?
     fi
 
-    # 1. Prefer explicit project dir (set by Claude Code for the active project)
-    if [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
-        root="$CLAUDE_PROJECT_DIR"
-    fi
-
-    # 2. Fall back to git root
-    if [[ -z "$root" ]]; then
-        root=$(git rev-parse --show-toplevel 2>/dev/null) || root=""
-    fi
-
-    # 3. Fall back to CWD only if .clavain/interspect/ already exists there
-    if [[ -z "$root" && -d "$(pwd)/.clavain/interspect" ]]; then
-        root=$(pwd)
-    fi
-
-    # No valid root found — caller handles failure
-    if [[ -z "$root" ]]; then
-        [[ "${INTERSPECT_DEBUG:-}" == "1" ]] && echo "[interspect-debug] _interspect_db_path: no valid root found (CLAUDE_PROJECT_DIR=${CLAUDE_PROJECT_DIR:-unset}, git=failed, cwd=$(pwd))" >&2
+    # No usable root: the caller fails open without writing to the CWD.
+    if ! root=$(_interspect_project_root); then
+        [[ "${INTERSPECT_DEBUG:-}" == "1" ]] && echo "[interspect-debug] _interspect_db_path: rejected/missing root (CLAUDE_PROJECT_DIR=${CLAUDE_PROJECT_DIR:-unset}, cwd=$(pwd))" >&2
         return 1
     fi
 
@@ -120,9 +105,24 @@ PRIVATE_DB
     echo "${root}/.clavain/interspect/interspect.db"
 }
 
+# Returns the project root: CLAUDE_PROJECT_DIR, else the git root. Fails when there
+# is neither, or when it is a shared temp root or /, so that nothing falls back to
+# the CWD. Every reader and writer of project files uses this one rule.
+_interspect_project_root() {
+    local root="${CLAUDE_PROJECT_DIR:-}" resolved=""
+    [[ -n "$root" ]] || root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+    # `cd ""` succeeds and stays put, so an empty root must stop here.
+    [[ -n "$root" ]] || return 1
+    resolved=$(cd -- "$root" 2>/dev/null && pwd -P) || resolved="${root%/}"
+    case "$resolved" in
+        ""|"/"|"/tmp"|"/var/tmp"|"/private/tmp"|"/private/var/tmp"|"/dev/shm") return 1 ;;
+    esac
+    echo "$root"
+}
+
 # Returns the project name (basename of repo root).
 _interspect_project_name() {
-    basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    basename "$(_interspect_project_root || pwd)"
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -458,7 +458,12 @@ _interspect_load_manifest() {
     _INTERSPECT_MANIFEST_LOADED=1
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        _INTERSPECT_PROTECTED_PATHS=()
+        _INTERSPECT_ALLOW_LIST=()
+        _INTERSPECT_ALWAYS_PROPOSE=()
+        return 1
+    }
     local manifest="${root}/${_INTERSPECT_MANIFEST}"
 
     _INTERSPECT_PROTECTED_PATHS=()
@@ -587,8 +592,8 @@ _interspect_load_confidence() {
     _INTERSPECT_CONFIDENCE_LOADED=1
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-    local conf="${root}/${_INTERSPECT_CONFIDENCE_JSON}"
+    root=$(_interspect_project_root) || root=""
+    local conf="${root:+${root}/${_INTERSPECT_CONFIDENCE_JSON}}"
 
     # Defaults from design §3.3
     _INTERSPECT_MIN_SESSIONS=3
@@ -992,7 +997,10 @@ _interspect_validate_overrides_path() {
 # Args: none (uses FLUX_ROUTING_OVERRIDES_PATH or default)
 _interspect_read_routing_overrides() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo '{"version":1,"overrides":[]}'
+        return 0
+    }
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     # Path traversal protection
@@ -1046,7 +1054,10 @@ _interspect_read_routing_overrides() {
 # Prevents torn reads during concurrent apply operations.
 _interspect_read_routing_overrides_locked() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo '{"version":1,"overrides":[]}'
+        return 0
+    }
     local lockdir="${root}/.clavain/interspect"
     local lockfile="${lockdir}/.git-lock"
 
@@ -1081,7 +1092,7 @@ _interspect_read_routing_overrides_locked() {
 _interspect_write_routing_overrides() {
     local content="$1"
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1151,7 +1162,7 @@ _interspect_apply_routing_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     # Validate path (no traversal)
@@ -1366,7 +1377,7 @@ _interspect_apply_propose() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1503,7 +1514,7 @@ _interspect_approve_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1735,7 +1746,7 @@ _interspect_revert_routing_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1875,7 +1886,10 @@ _interspect_set_autonomy() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo "ERROR: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+        return 1
+    }
     local conf="${root}/${_INTERSPECT_CONFIDENCE_JSON}"
 
     if [[ ! -f "$conf" ]]; then
@@ -1998,7 +2012,7 @@ _interspect_same_session_proposed() {
     [[ -z "$current_session" ]] && return 1  # No session ID → can't check, allow
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     local fullpath="${root}/${filepath}"
     [[ -f "$fullpath" ]] || return 1
@@ -2867,7 +2881,7 @@ _interspect_mkdir_lock_release() { rm -rf "${1}.d" 2>/dev/null || true; }
 # Usage: _interspect_flock_git _interspect_write_overlay_locked arg1 arg2 ...
 _interspect_flock_git() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local lockdir="${root}/.clavain/interspect"
     local lockfile="${lockdir}/.git-lock"
 
@@ -2991,10 +3005,7 @@ _interspect_review_id_from_findings() {
 # These bridges keep JSON strings intact; no jq -r or shell identity rewriting.
 _interspect_migrate_gate() {
     local request root
-    root="${CLAUDE_PROJECT_DIR:-}"
-    if [[ -z "$root" ]]; then
-        root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-    fi
+    root=$(_interspect_project_root) || return 1
     # Reconcile the same policy file the readers and approvals use.
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     _interspect_validate_overrides_path "$filepath" || return 1
@@ -4076,8 +4087,7 @@ print(json.dumps(out, separators=(',', ':')))
 _interspect_write_plan_execution_calibration() {
     local stats out root
     stats=$(_interspect_compute_plan_execution_stats) || return 0
-    root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}" || root=""
-    [[ -z "$root" ]] && return 0
+    root=$(_interspect_project_root) || return 0
     out="${root}/.clavain/interspect/plan-execution-calibration.json"
     printf '%s' "$stats" | jq --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{schema_version: 1, generated_at: $ts} + .' > "${out}.tmp" 2>/dev/null && mv "${out}.tmp" "$out"
@@ -4171,7 +4181,7 @@ _interspect_read_overlays() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 0
     local overlay_dir="${root}/.clavain/interspect/overlays/${agent}"
 
     [[ -d "$overlay_dir" ]] || return 0
@@ -4264,7 +4274,7 @@ _interspect_write_overlay() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
 
     # Assemble path from validated components (F9)
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
@@ -4443,7 +4453,7 @@ _interspect_disable_overlay() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -4833,7 +4843,7 @@ _interspect_generate_overlay() {
     # Detect project type
     local project_type=""
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || root=/nonexistent
     if [[ -f "${root}/go.mod" ]]; then project_type="Go"
     elif [[ -f "${root}/package.json" ]]; then project_type="TypeScript/JavaScript"
     elif [[ -f "${root}/pyproject.toml" || -f "${root}/setup.py" ]]; then project_type="Python"
@@ -5073,7 +5083,7 @@ _interspect_write_tool_remediation() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -5189,7 +5199,7 @@ _interspect_disable_tool_remediation() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -5290,7 +5300,7 @@ _interspect_load_skill_autonomy_policy() {
     _INTERSPECT_SKILL_POLICY_LOADED=1
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || root=/nonexistent
     local policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
 
     _INTERSPECT_SKILL_AUTO_APPLY="$_INTERSPECT_SKILL_AUTO_APPLY_DEFAULT"
@@ -5488,7 +5498,7 @@ _interspect_upsert_skill_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     _interspect_validate_overrides_path "$filepath" || return 1
     local fullpath="${root}/${filepath}"

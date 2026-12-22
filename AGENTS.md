@@ -13,7 +13,7 @@
 | Repo | `https://github.com/mistakeknot/interspect` |
 | Namespace | `interspect:` |
 | Manifest | `.claude-plugin/plugin.json` |
-| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 3 hooks (SessionStart + PostToolUse + Stop), 1 script |
+| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 3 hooks (SessionStart + PostToolUse + Stop), maintenance scripts in `scripts/` |
 | License | MIT |
 
 ### Release workflow
@@ -64,6 +64,7 @@ interspect/
 │   ├── interspect-evidence.sh    # PostToolUse: record evidence on Task tool use
 │   └── interspect-session-end.sh # Stop: close session record
 ├── scripts/
+│   ├── learning_loop/            # Joins review results to work items (see § Learning loop)
 │   └── bump-version.sh
 ├── CLAUDE.md
 ├── AGENTS.md                     # This file
@@ -123,6 +124,22 @@ them mid-task.
 | `interspect-session.sh` | SessionStart | Record session, consume kernel events, check canary alerts |
 | `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
 | `interspect-session-end.sh` | Stop | Close session record |
+
+## Learning loop
+
+`scripts/learning_loop/` reads review receipts and other local records, joins each
+verdict to the model that produced the work, and stores the result in its own
+SQLite file. It proposes changes and never applies them. List its commands with:
+
+```bash
+PYTHONPATH=scripts python3 -m learning_loop --help
+```
+
+## Project root
+
+`_interspect_project_root` is the only rule for finding the project:
+`CLAUDE_PROJECT_DIR` if set, otherwise the git root. It never uses the current
+directory and refuses `/` and shared temp directories. Callers must handle failure.
 
 ## Core Library
 

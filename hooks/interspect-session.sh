@@ -44,7 +44,7 @@ sqlite3 "$_INTERSPECT_DB" \
 # Resolve active ic run for this project (fail-open)
 RUN_ID=""
 if command -v ic &>/dev/null; then
-    PROJECT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    PROJECT_ROOT=$(_interspect_project_root) || PROJECT_ROOT=/nonexistent
     RUN_ID=$(ic run current --project="$PROJECT_ROOT" 2>/dev/null) || RUN_ID=""
 fi
 
@@ -116,7 +116,7 @@ _interspect_update_session_source "$SESSION_ID" "$SESSION_SOURCE" 2>/dev/null ||
 
 # Sweep unrecorded verdicts from previous quality-gates runs
 # Use absolute path — hook CWD may be plugin install dir, not project root
-_SWEEP_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+_SWEEP_ROOT=$(_interspect_project_root) || _SWEEP_ROOT=/nonexistent
 _interspect_sweep_verdicts "${_SWEEP_ROOT}/.clavain/verdicts" "$SESSION_ID" 2>/dev/null || true
 
 # Check for canary alerts — evaluate completed canaries first
@@ -126,7 +126,7 @@ _interspect_check_canaries >/dev/null 2>&1 || true
 SUMMARY_PARTS=()
 
 # Active routing overrides
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+ROOT=$(_interspect_project_root) || ROOT=/nonexistent
 OVERRIDES_FILE="${ROOT}/${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 if [[ -f "$OVERRIDES_FILE" ]]; then
     OVERRIDE_COUNT=$(jq '[.overrides[] | select(.action == "exclude")] | length' "$OVERRIDES_FILE" 2>/dev/null || echo "0")
@@ -156,7 +156,7 @@ if (( ALERT_COUNT > 0 )); then
 fi
 
 # Inject active overlays into session context (fail-open)
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+ROOT=$(_interspect_project_root) || ROOT=/nonexistent
 OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays"
 if [[ -d "$OVERLAY_DIR" ]]; then
     OVERLAY_TOKENS=0
