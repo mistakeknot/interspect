@@ -13,7 +13,7 @@
 | Repo | `https://github.com/mistakeknot/interspect` |
 | Namespace | `interspect:` |
 | Manifest | `.claude-plugin/plugin.json` |
-| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 3 hooks (SessionStart + PostToolUse + Stop), 1 script |
+| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 3 hooks (SessionStart + PostToolUse + Stop), maintenance scripts in `scripts/` |
 | License | MIT |
 
 ### Release workflow
@@ -64,6 +64,7 @@ interspect/
 │   ├── interspect-evidence.sh    # PostToolUse: record evidence on Task tool use
 │   └── interspect-session-end.sh # Stop: close session record
 ├── scripts/
+│   ├── learning_loop/            # Joins review results to work items (see § Learning loop)
 │   └── bump-version.sh
 ├── CLAUDE.md
 ├── AGENTS.md                     # This file
@@ -123,6 +124,34 @@ them mid-task.
 | `interspect-session.sh` | SessionStart | Record session, consume kernel events, check canary alerts |
 | `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
 | `interspect-session-end.sh` | Stop | Close session record |
+
+## Learning loop
+
+`scripts/learning_loop/` reads review receipts and other local records, joins each
+verdict to the model that produced the work, and stores the result in its own
+SQLite file. It proposes changes and never applies them. List its commands with:
+
+```bash
+PYTHONPATH=scripts python3 -m learning_loop --help
+```
+
+## Project root
+
+One rule resolves the project root across hooks, commands, and standalone Python
+scripts (`_interspect_project_root` in `hooks/lib-interspect.sh`,
+`resolve_project_root` in `scripts/project_root.py`):
+`CLAUDE_PROJECT_DIR` if set, otherwise the git repository root. It never walks
+ancestor `.clavain` directories, never falls back to the current working
+directory, and refuses `/`, shared temp directories (`/tmp`, `/var/tmp`,
+`/private/tmp`, `/private/var/tmp`, `/dev/shm`), symlinks to them, and
+non-directories. Git facts (project name, commit SHA, branch, diffs) are read
+from the selected root via `git -C`, never from CWD, and callers must handle
+failure without constructing paths such as `/.clavain/...`.
+
+Explicit overrides keep their documented behavior: `INTERSPECT_PRIVATE_DB`
+redirects hook/library evidence storage, `INTERSPECT_DB` overrides the ledger
+path in `scripts/harness_write.py`, `--db`/`--repo-root` override standalone
+scripts, and `scripts/learning_loop/` uses its own state store outside `.clavain`.
 
 ## Core Library
 

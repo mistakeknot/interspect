@@ -38,8 +38,22 @@ DB=$(_interspect_db_path)
 ## Read Pending Proposals
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+
+ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
 FILEPATH="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+_interspect_validate_overrides_path "$FILEPATH" || exit 1
 FULLPATH="${ROOT}/${FILEPATH}"
 
 if [[ ! -f "$FULLPATH" ]]; then

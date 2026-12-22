@@ -41,15 +41,11 @@ from pathlib import Path
 # Also support the existing file-based module loader used by snapshot consumers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from interspect_gate import eligible_sql, skill_signal_eligible_sql
+from project_root import ProjectRootError, resolve_project_root
 
 
-def find_repo_root(start: Path) -> Path:
-    p = start.resolve()
-    while p != p.parent:
-        if (p / ".clavain").exists() or (p / ".git").exists():
-            return p
-        p = p.parent
-    return start.resolve()
+def find_repo_root(start: Path | None = None) -> Path:
+    return resolve_project_root(start)
 
 
 def load_calibration(path: Path) -> dict | None:
@@ -389,7 +385,7 @@ def main() -> int:
     ap.add_argument("--hit-rate-delta", type=float, default=0.2)
     ap.add_argument("--rank-delta", type=int, default=5)
     ap.add_argument("--min-correlation", type=float, default=0.7)
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     ap.add_argument(
         "--dry-run-safe",
         action="store_true",
@@ -401,7 +397,11 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
+    try:
+        repo_root = resolve_project_root(args.repo_root)
+    except ProjectRootError as exc:
+        print(f"calibrate-audit: {exc}", file=sys.stderr)
+        return 1
     calibration_dir = repo_root / ".clavain" / "interspect"
     current_path = calibration_dir / "routing-calibration.json"
     history_dir = calibration_dir / "calibration-history"
