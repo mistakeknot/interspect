@@ -3,11 +3,14 @@
 Key invariants:
 - Synthetic/test rows (`classification == 'excluded'`) are excluded from headline metrics
   and counted explicitly per source and per rule (never dropped silently).
-- Ambiguous rows (`classification == 'unclassified'`) are reported in their own
-  `unclassified` section, strictly OUTSIDE headline rates and proposals.
+- Ambiguous or unverified rows (`classification == 'unclassified'`, including missing
+  classification) are reported in `unclassified`, strictly OUTSIDE headline rates and proposals.
 - Verdict-less dispatches (`verdict == 'UNKNOWN'`) are reported separately from
   verdict-bearing reviews (`PASS`, `PASS_WITH_NOTES`, `BLOCK`) and are never called
   review verdicts.
+- Fix rounds are counted ONLY when there is evidence of a changed head_sha or a completed
+  producer/fix run between reviews; independent subsequent reviews without rework evidence
+  are reported separately in `subsequent_reviews_without_rework`.
 - Unknown stays None (`null` in JSON) and is explicitly counted.
 - Every rate includes its exact sample size `n`.
 - Groups with `n < min_rank_n` (default 10), and the `null` group, receive `rank = None`.
@@ -20,6 +23,8 @@ from __future__ import annotations
 import datetime as dt
 from collections import Counter, defaultdict
 from typing import Any
+
+from .normalize import parse_timestamp
 
 MIN_RANK_N = 10
 KNOWN_VERDICTS = frozenset({"PASS", "PASS_WITH_NOTES", "BLOCK"})
@@ -43,12 +48,34 @@ def _mean(total: int, den: int) -> float | None:
     return round(total / den, 4)
 
 
+def _sort_key_for_review(ev: dict[str, Any]) -> tuple[int, str, int, str]:
+    ts_raw = ev.get("occurred_at")
+    parsed, ok = parse_timestamp(ts_raw)
+    if ok and parsed is not None:
+        if parsed.tzinfo is not None:
+            ts_key = parsed.astimezone(dt.timezone.utc).isoformat()
+        else:
+            ts_key = parsed.isoformat()
+        has_ts = 0
+    else:
+        ts_key = str(ts_raw or "")
+        has_ts = 1
+    rn = ev.get("round_num")
+    rn_int = rn if isinstance(rn, int) and not isinstance(rn, bool) else 0
+    return (has_ts, ts_key, rn_int, str(ev.get("dedup_key") or ""))
+
+
+def _ts_comparable(a: dt.datetime | None, b: dt.datetime | None) -> bool:
+    return a is not None and b is not None and (a.tzinfo is None) == (b.tzinfo is None)
+
+
 def _build_group_stats(
     model_key: Any,
     verdict_reviews: list[dict[str, Any]],
     verdictless_dispatches: list[dict[str, Any]],
     overrides: list[dict[str, Any]],
     merged_work_items_count: int | None,
+    rework_timestamps_by_item: dict[str, list[dt.datetime]],
     *,
     min_rank_n: int = MIN_RANK_N,
 ) -> dict[str, Any]:
@@ -85,23 +112,92 @@ def _build_group_stats(
         else:
             unattributed_reviews += 1
 
-    # First-round-only reject rate and fix rounds per attributed work item
+    # First-round-only reject rate and evidence-backed fix rounds per attributed work item
     work_items_n = len(by_work_item)
     first_round_blocks = 0
     blocked_work_items_n = 0
     reworked_work_items_n = 0
     total_fix_rounds = 0
+    subsequent_without_rework = 0
 
-    for _wid, items in by_work_item.items():
-        items_sorted = sorted(items, key=lambda x: (x.get("occurred_at") or "", x.get("round_num") or 0))
-        if items_sorted and items_sorted[0].get("verdict") == "BLOCK":
-            first_round_blocks += 1
+    for wid, items in by_work_item.items():
+        items_sorted = sorted(items, key=_sort_key_for_review)
+        rework_ts = rework_timestamps_by_item.get(wid, ())
+
+        # First round: initial review plus any concurrent reviews on the same non-None head
+        # before any intervening rework.
+        if items_sorted:
+            first_sha = items_sorted[0].get("head_sha")
+            first_ts, _ = parse_timestamp(items_sorted[0].get("occurred_at"))
+            round0_blocked = items_sorted[0].get("verdict") == "BLOCK"
+            if not round0_blocked and first_sha:
+                for it in items_sorted[1:]:
+                    if it.get("head_sha") != first_sha:
+                        break
+                    it_ts, _ = parse_timestamp(it.get("occurred_at"))
+                    if any(
+                        _ts_comparable(first_ts, rts) and _ts_comparable(rts, it_ts) and first_ts < rts <= it_ts
+                        for rts in rework_ts
+                    ):
+                        break
+                    if it.get("verdict") == "BLOCK":
+                        round0_blocked = True
+                        break
+            if round0_blocked:
+                first_round_blocks += 1
+
         first_block_idx = next((i for i, it in enumerate(items_sorted) if it.get("verdict") == "BLOCK"), None)
         if first_block_idx is not None:
             blocked_work_items_n += 1
-            subsequent = len(items_sorted) - 1 - first_block_idx
-            total_fix_rounds += subsequent
-            if subsequent > 0:
+            anchor_sha = items_sorted[first_block_idx].get("head_sha")
+            anchor_ts, _ = parse_timestamp(items_sorted[first_block_idx].get("occurred_at"))
+            consumed_rework = 0
+            # Skip producer runs that completed at or before the initial BLOCK.
+            if anchor_ts is not None:
+                while consumed_rework < len(rework_ts):
+                    rts = rework_ts[consumed_rework]
+                    if _ts_comparable(rts, anchor_ts) and rts <= anchor_ts:
+                        consumed_rework += 1
+                    else:
+                        break
+
+            item_fix_rounds = 0
+            for it in items_sorted[first_block_idx + 1:]:
+                cur_sha = it.get("head_sha")
+                cur_ts, _ = parse_timestamp(it.get("occurred_at"))
+
+                head_changed = bool(anchor_sha and cur_sha and cur_sha != anchor_sha)
+
+                has_producer_between = False
+                next_consumed = consumed_rework
+                if anchor_ts is not None and cur_ts is not None:
+                    while next_consumed < len(rework_ts):
+                        rts = rework_ts[next_consumed]
+                        if not _ts_comparable(rts, cur_ts) or not _ts_comparable(anchor_ts, rts):
+                            break
+                        if rts <= cur_ts:
+                            if rts > anchor_ts:
+                                has_producer_between = True
+                            next_consumed += 1
+                        else:
+                            break
+
+                if head_changed or has_producer_between:
+                    item_fix_rounds += 1
+                    if cur_sha:
+                        anchor_sha = cur_sha
+                    if cur_ts is not None:
+                        anchor_ts = cur_ts
+                    consumed_rework = next_consumed
+                else:
+                    subsequent_without_rework += 1
+                    if not anchor_sha and cur_sha:
+                        anchor_sha = cur_sha
+                    if cur_ts is not None and (anchor_ts is None or (_ts_comparable(anchor_ts, cur_ts) and cur_ts > anchor_ts)):
+                        anchor_ts = cur_ts
+
+            total_fix_rounds += item_fix_rounds
+            if item_fix_rounds > 0:
                 reworked_work_items_n += 1
 
     # Overrides: follow-up fixes, explicit fix_round overrides, and post-merge escaped defects
@@ -165,6 +261,7 @@ def _build_group_stats(
         "blocked_work_items_n": blocked_work_items_n,
         "reworked_work_items_n": reworked_work_items_n,
         "total_fix_rounds": total_fix_rounds,
+        "subsequent_reviews_without_rework": subsequent_without_rework,
         "explicit_fix_overrides_n": explicit_fix_overrides,
         "mean_fix_rounds_per_work_item": _mean(total_fix_rounds, work_items_n),
         "mean_fix_rounds_per_blocked_item": _mean(total_fix_rounds, blocked_work_items_n),
@@ -217,17 +314,80 @@ def _summarize_bucket(items: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _summarize_malformed(
+    malformed: list[dict[str, Any]] | None,
+    sources: dict[str, Any] | None,
+) -> dict[str, Any]:
+    by_source: Counter[str] = Counter()
+    by_reason: Counter[str] = Counter()
+    if malformed is not None:
+        for mf in malformed:
+            by_source[str(mf.get("source_kind") or "unknown")] += 1
+            by_reason[str(mf.get("reason") or "unspecified")] += 1
+        return {
+            "total": len(malformed),
+            "by_source": dict(sorted(by_source.items())),
+            "by_reason": dict(sorted(by_reason.items())),
+        }
+    total = 0
+    if isinstance(sources, dict):
+        for sname, sdata in sources.items():
+            if not isinstance(sdata, dict):
+                continue
+            cnt = sdata.get("malformed")
+            if isinstance(cnt, int) and cnt > 0:
+                total += cnt
+                by_source[sname] += cnt
+                for rsn, rcnt in (sdata.get("malformed_by_reason") or {}).items():
+                    by_reason[str(rsn)] += int(rcnt)
+    return {
+        "total": total,
+        "by_source": dict(sorted(by_source.items())),
+        "by_reason": dict(sorted(by_reason.items())),
+    }
+
+
+def _build_rework_timestamps(
+    real_overrides: list[dict[str, Any]],
+    producer_runs: list[dict[str, Any]] | None,
+) -> dict[str, list[dt.datetime]]:
+    by_item: dict[str, list[dt.datetime]] = defaultdict(list)
+    for ov in real_overrides:
+        if ov.get("override_kind") == "fix_round" and ov.get("work_item_id"):
+            ts, ok = parse_timestamp(ov.get("occurred_at"))
+            if ok and ts is not None:
+                by_item[str(ov["work_item_id"])].append(ts)
+    for run in (producer_runs or ()):
+        if run.get("classification", "real") != "real":
+            continue
+        wid = run.get("work_item_id")
+        if not wid:
+            continue
+        ts, ok = parse_timestamp(run.get("completed_at") or run.get("started_at"))
+        if ok and ts is not None:
+            by_item[str(wid)].append(ts)
+    out: dict[str, list[dt.datetime]] = {}
+    for wid, ts_list in by_item.items():
+        # Sort separately if mixed naive/aware exist so sort never raises TypeError.
+        aware = sorted({t for t in ts_list if t.tzinfo is not None})
+        naive = sorted({t for t in ts_list if t.tzinfo is None})
+        out[wid] = aware + naive
+    return out
+
+
 def build_census(
     events: list[dict[str, Any]],
     *,
     sources: dict[str, Any] | None = None,
     merged_work_items: dict[str, dict[str, Any]] | None = None,
+    producer_runs: list[dict[str, Any]] | None = None,
+    malformed: list[dict[str, Any]] | None = None,
     min_rank_n: int = MIN_RANK_N,
 ) -> dict[str, Any]:
     """Compute the read-only defect census with excluded, unclassified, and verdictless separated."""
     excluded_events = [e for e in events if e.get("classification") == "excluded"]
-    unclassified_events = [e for e in events if e.get("classification") == "unclassified"]
-    real_events = [e for e in events if (e.get("classification") or "real") == "real"]
+    real_events = [e for e in events if e.get("classification") == "real"]
+    unclassified_events = [e for e in events if e.get("classification") not in ("real", "excluded")]
 
     verdict_reviews = [
         e for e in real_events
@@ -239,17 +399,22 @@ def build_census(
     ]
     real_overrides = [e for e in real_events if e.get("event_kind") == "agent_override"]
 
+    rework_by_item = _build_rework_timestamps(real_overrides, producer_runs)
+
+    real_merges = {
+        k: info
+        for k, info in (merged_work_items or {}).items()
+        if isinstance(info, dict) and info.get("classification", "real") == "real"
+    }
     merged_by_prod: dict[str | None, set[str]] = defaultdict(set)
     merged_by_rev: dict[str | None, set[str]] = defaultdict(set)
     merged_by_pair: dict[tuple[str | None, str | None], set[str]] = defaultdict(set)
-    if merged_work_items:
-        for key, info in merged_work_items.items():
-            wid = info.get("pr_ref") or info.get("head_sha") or key
-            pm = info.get("producer_model")
-            rm = info.get("reviewer_model")
-            merged_by_prod[pm].add(wid)
-            merged_by_rev[rm].add(wid)
-            merged_by_pair[(pm, rm)].add(wid)
+    for key, info in real_merges.items():
+        pm = info.get("producer_model")
+        rm = info.get("reviewer_model")
+        merged_by_prod[pm].add(key)
+        merged_by_rev[rm].add(key)
+        merged_by_pair[(pm, rm)].add(key)
 
     # Group by producer_model
     prod_rev: dict[str | None, list[dict[str, Any]]] = defaultdict(list)
@@ -264,8 +429,10 @@ def build_census(
 
     by_producer: list[dict[str, Any]] = []
     for pm in sorted(set(prod_rev) | set(prod_ov), key=lambda x: (x is None, x or "")):
-        m_cnt = len(merged_by_prod[pm]) if merged_work_items else None
-        stats = _build_group_stats(pm, prod_rev[pm], prod_vless[pm], prod_ov[pm], m_cnt, min_rank_n=min_rank_n)
+        m_cnt = len(merged_by_prod[pm]) if real_merges else None
+        stats = _build_group_stats(
+            pm, prod_rev[pm], prod_vless[pm], prod_ov[pm], m_cnt, rework_by_item, min_rank_n=min_rank_n
+        )
         by_producer.append({"producer_model": pm, **stats})
     _assign_ranks(by_producer)
 
@@ -282,8 +449,10 @@ def build_census(
 
     by_reviewer: list[dict[str, Any]] = []
     for rm in sorted(set(rev_rev) | set(rev_ov), key=lambda x: (x is None, x or "")):
-        m_cnt = len(merged_by_rev[rm]) if merged_work_items else None
-        stats = _build_group_stats(rm, rev_rev[rm], rev_vless[rm], rev_ov[rm], m_cnt, min_rank_n=min_rank_n)
+        m_cnt = len(merged_by_rev[rm]) if real_merges else None
+        stats = _build_group_stats(
+            rm, rev_rev[rm], rev_vless[rm], rev_ov[rm], m_cnt, rework_by_item, min_rank_n=min_rank_n
+        )
         by_reviewer.append({"reviewer_model": rm, **stats})
     _assign_ranks(by_reviewer)
 
@@ -303,18 +472,16 @@ def build_census(
         set(pair_rev) | set(pair_ov),
         key=lambda x: (x[0] is None, x[0] or "", x[1] is None, x[1] or ""),
     ):
-        m_cnt = len(merged_by_pair[pair]) if merged_work_items else None
-        stats = _build_group_stats(pair, pair_rev[pair], pair_vless[pair], pair_ov[pair], m_cnt, min_rank_n=min_rank_n)
+        m_cnt = len(merged_by_pair[pair]) if real_merges else None
+        stats = _build_group_stats(
+            pair, pair_rev[pair], pair_vless[pair], pair_ov[pair], m_cnt, rework_by_item, min_rank_n=min_rank_n
+        )
         by_pair.append({"producer_model": pair[0], "reviewer_model": pair[1], **stats})
     _assign_ranks(by_pair)
 
-    overall_m = (
-        len({info.get("pr_ref") or info.get("head_sha") or k for k, info in (merged_work_items or {}).items()})
-        if merged_work_items
-        else None
-    )
+    overall_m = len(real_merges) if real_merges else None
     overall = _build_group_stats(
-        "overall", verdict_reviews, verdictless_dispatches, real_overrides, overall_m, min_rank_n=min_rank_n
+        "overall", verdict_reviews, verdictless_dispatches, real_overrides, overall_m, rework_by_item, min_rank_n=min_rank_n
     )
     overall["rank"] = None
     overall["rank_eligible"] = False
@@ -326,8 +493,10 @@ def build_census(
     vless_by_prod = Counter(e.get("producer_model") for e in verdictless_dispatches)
     vless_by_rev = Counter(e.get("reviewer_model") for e in verdictless_dispatches)
 
+    malformed_summary = _summarize_malformed(malformed, sources)
+
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "min_rank_n": min_rank_n,
         "read_only": True,
@@ -335,6 +504,7 @@ def build_census(
         "sources": sources or {},
         "excluded": _summarize_bucket(excluded_events),
         "unclassified": _summarize_bucket(unclassified_events),
+        "malformed": malformed_summary,
         "verdictless_dispatches": {
             "total": len(verdictless_dispatches),
             "by_source": dict(sorted(vless_by_source.items())),
@@ -355,6 +525,7 @@ def build_census(
             "agent_overrides_total": len(real_overrides),
             "excluded_total": len(excluded_events),
             "unclassified_total": len(unclassified_events),
+            "malformed_total": malformed_summary["total"],
             "unknown_producer_reviews": unknown_producer_reviews,
             "unknown_producer_rate": _rate(unknown_producer_reviews, len(verdict_reviews)),
             "unknown_reviewer_reviews": unknown_reviewer_reviews,
@@ -433,6 +604,7 @@ def render_census_markdown(census: dict[str, Any], proposals: list[dict[str, Any
     ex = census["excluded"]
     un = census["unclassified"]
     vl = census["verdictless_dispatches"]
+    mf = census.get("malformed") or {"total": 0, "by_source": {}, "by_reason": {}}
 
     lines = [
         "# Defect Census Report (Read-Only)",
@@ -442,7 +614,7 @@ def render_census_markdown(census: dict[str, Any], proposals: list[dict[str, Any
         "## Totals (Real Verdict-Bearing Reviews Only)",
         f"- Events scanned: {t['events_scanned']} (real verdict-bearing reviews={t['review_verdicts_total']}, "
         f"real verdict-less dispatches={t['verdictless_dispatches_total']}, real overrides={t['agent_overrides_total']}, "
-        f"excluded synthetic={t['excluded_total']}, unclassified={t['unclassified_total']})",
+        f"excluded synthetic={t['excluded_total']}, unclassified={t['unclassified_total']}, malformed={mf['total']})",
         f"- Review verdicts: PASS={t['verdicts']['PASS']}, PASS_WITH_NOTES={t['verdicts']['PASS_WITH_NOTES']}, "
         f"BLOCK={t['verdicts']['BLOCK']} (all-rounds reject rate {_fmt_pct(t['reject_rate'], t['reject_rate_n'])}; "
         f"first-round-only reject rate {_fmt_pct(t['first_round_reject_rate'], t['first_round_n'])})",
@@ -453,17 +625,21 @@ def render_census_markdown(census: dict[str, Any], proposals: list[dict[str, Any
         f"(mean {_fmt_float(t['mean_findings_per_review'], t['findings_reported_n'])}; unknown on {t['findings_unknown_n']} reviews; "
         f"blocking={t['blocking_findings_total']} across {t['blocking_findings_reported_n']} reviews)",
         f"- Fix rounds: {t['total_fix_rounds']} across {t['work_items_n']} attributed work items "
-        f"({t['blocked_work_items_n']} blocked, mean/blocked={_fmt_float(t['mean_fix_rounds_per_blocked_item'], t['blocked_work_items_n'])})",
+        f"({t['blocked_work_items_n']} blocked, mean/blocked={_fmt_float(t['mean_fix_rounds_per_blocked_item'], t['blocked_work_items_n'])}; "
+        f"subsequent reviews without rework={t.get('subsequent_reviews_without_rework', 0)})",
         f"- Follow-up fixes: {t['followup_fixes']} | Escaped defects: {t['escaped_defects']} "
         f"(operational-slip={t['escaped_by_class']['operational-slip']}, "
         f"semantic-drift={t['escaped_by_class']['semantic-drift']}, "
-        f"null={t['escaped_by_class']['null']})",
+        f"null={t['escaped_by_class']['null']}; merged={t['merged_items_n']}, rate={_fmt_pct(t['escaped_defect_rate'], t['escaped_defect_rate_n'])})",
         "",
         "## Excluded Synthetic / Non-Receipt Rows (Outside Headline Rates)",
         f"- Total excluded: {ex['total']} | By source: `{ex['by_source']}` | By rule: `{ex['by_reason']}`",
         "",
         "## Unclassified Rows (Outside Headline Rates)",
         f"- Total unclassified: {un['total']} | By source: `{un['by_source']}` | By reason: `{un['by_reason']}` | Verdicts: `{un['verdicts']}`",
+        "",
+        "## Malformed Records (Skipped Without Aborting Neighbors)",
+        f"- Total malformed: {mf['total']} | By source: `{mf['by_source']}` | By reason: `{mf['by_reason']}`",
         "",
         "## Real Verdict-Less Dispatches (Separate from Review Verdicts)",
         f"- Total real verdict-less dispatches: {vl['total']} "

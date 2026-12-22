@@ -5,11 +5,13 @@ Subcommands:
                            [--dispatch-receipts FILE] [--t3-db DB] [--rulings FILE]
     learning_loop record   --db PATH (--json FILE | --event-kind ... [flags])
     learning_loop census   (--db PATH | --reviews-dir DIR ...) [--format json|markdown]
-                           [--include-proposals] [--min-rank-n 10]
+                           [--include-proposals] [--min-rank-n 10] [--out FILE]
     learning_loop propose  (--db PATH | --reviews-dir DIR ...) [--format json|markdown]
                            [--min-rank-n 10]
 
 Never writes into the current working directory. Read-only census/propose never modify any DB.
+Refuses any output that overlaps an input or another output (including symlinks, hard links,
+and SQLite -wal/-shm/-journal sidecars) before opening anything for writing.
 """
 
 from __future__ import annotations
@@ -22,9 +24,17 @@ from typing import Any
 
 from .census import MIN_RANK_N, build_census, render_census_markdown
 from .classify import FilterConfig
-from .ingest import build_manual_event, collect_events
+from .ingest import MAX_JSON_FILE_BYTES, CollectBundle, build_manual_event, collect_bundle
 from .proposals import generate_proposals
-from .store import DEFAULT_TIMEOUT, LearningLoopStore, StoreError, resolve_db_path
+from .store import (
+    DEFAULT_TIMEOUT,
+    LearningLoopStore,
+    StoreError,
+    atomic_write_text,
+    resolve_db_path,
+    validate_no_io_overlap,
+    validate_output_file_path,
+)
 
 
 def _add_source_args(p: argparse.ArgumentParser) -> None:
@@ -51,14 +61,47 @@ def _load_filter_config(path: str | None) -> FilterConfig | None:
         raise StoreError("invalid_filter_config", f"cannot load filter config {path}: {exc}") from exc
 
 
+def _collect_source_inputs(args: argparse.Namespace) -> list[tuple[str, pathlib.Path, str]]:
+    inputs: list[tuple[str, pathlib.Path, str]] = []
+    if getattr(args, "reviews_dir", None):
+        inputs.append(("--reviews-dir", pathlib.Path(args.reviews_dir), "dir"))
+    if getattr(args, "intercore_db", None):
+        inputs.append(("--intercore-db", pathlib.Path(args.intercore_db), "sqlite"))
+    if getattr(args, "dispatch_receipts", None):
+        inputs.append(("--dispatch-receipts", pathlib.Path(args.dispatch_receipts), "file"))
+    if getattr(args, "t3_db", None):
+        inputs.append(("--t3-db", pathlib.Path(args.t3_db), "sqlite"))
+    if getattr(args, "rulings", None):
+        inputs.append(("--rulings", pathlib.Path(args.rulings), "file"))
+    if getattr(args, "filter_config", None):
+        inputs.append(("--filter-config", pathlib.Path(args.filter_config), "file"))
+    return inputs
+
+
 def cmd_ingest(args: argparse.Namespace) -> int:
     try:
         db_path = resolve_db_path(args.db)
+        validate_no_io_overlap(
+            _collect_source_inputs(args),
+            [("--db", db_path, "sqlite")],
+        )
         fcfg = _load_filter_config(args.filter_config)
     except StoreError as exc:
         return _emit_error(exc.code, str(exc))
 
-    events, sources, _merged = collect_events(
+    store = LearningLoopStore(db_path, timeout=args.sqlite_timeout)
+    seed_reviews: list[dict[str, Any]] | None = None
+    seed_merges: dict[str, dict[str, Any]] | None = None
+    if args.rulings and db_path.exists():
+        try:
+            seed_reviews, seed_merges, _, _ = store.read_bundle()
+        except StoreError as exc:
+            # A database without learning tables has nothing to seed. Any other read failure would
+            # silently drop links to earlier merges, so stop before writing.
+            if exc.code != "missing_table":
+                return _emit_error(exc.code, str(exc))
+
+    bundle = collect_bundle(
         reviews_dir=args.reviews_dir,
         intercore_db=args.intercore_db,
         dispatch_receipts=args.dispatch_receipts,
@@ -66,19 +109,28 @@ def cmd_ingest(args: argparse.Namespace) -> int:
         rulings=args.rulings,
         timeout=args.sqlite_timeout,
         filter_config=fcfg,
+        seed_reviews=seed_reviews,
+        seed_merges=seed_merges,
     )
-    store = LearningLoopStore(db_path, timeout=args.sqlite_timeout)
     try:
-        counts = store.insert_events(events)
+        counts = store.ingest_bundle(
+            bundle.events,
+            merges=bundle.merges,
+            producer_runs=bundle.producer_runs,
+            malformed=bundle.malformed,
+            filter_config=fcfg,
+        )
     except StoreError as exc:
         return _emit_error(exc.code, str(exc))
 
     result = {
         "ok": True,
         "db": str(db_path),
-        "collected": len(events),
+        "collected": len(bundle.events),
+        "merges_collected": len(bundle.merges),
+        "malformed_total": len(bundle.malformed),
         **counts,
-        "sources": sources,
+        "sources": bundle.sources,
     }
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0
@@ -87,12 +139,24 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 def cmd_record(args: argparse.Namespace) -> int:
     try:
         db_path = resolve_db_path(args.db)
+        inputs: list[tuple[str, pathlib.Path, str]] = []
+        if args.json and args.json != "-":
+            inputs.append(("--json", pathlib.Path(args.json), "file"))
+        validate_no_io_overlap(inputs, [("--db", db_path, "sqlite")])
     except StoreError as exc:
         return _emit_error(exc.code, str(exc))
 
     try:
         if args.json:
-            raw_text = sys.stdin.read() if args.json == "-" else pathlib.Path(args.json).read_text(encoding="utf-8")
+            if args.json == "-":
+                raw_text = sys.stdin.read(MAX_JSON_FILE_BYTES + 1)
+                if len(raw_text) > MAX_JSON_FILE_BYTES:
+                    raise ValueError(f"stdin JSON exceeds {MAX_JSON_FILE_BYTES} bytes")
+            else:
+                jp = pathlib.Path(args.json)
+                if jp.stat().st_size > MAX_JSON_FILE_BYTES:
+                    raise ValueError(f"JSON file exceeds {MAX_JSON_FILE_BYTES} bytes: {jp}")
+                raw_text = jp.read_text(encoding="utf-8")
             payload = json.loads(raw_text)
         else:
             payload = {
@@ -134,17 +198,26 @@ def cmd_record(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_for_report(args: argparse.Namespace) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]] | None]:
+def _resolve_report_inputs(args: argparse.Namespace) -> tuple[bool, pathlib.Path | None, list[tuple[str, pathlib.Path, str]]]:
     has_direct_sources = any(
         getattr(args, attr, None) is not None
         for attr in ("reviews_dir", "intercore_db", "dispatch_receipts", "t3_db", "rulings")
     )
     if args.db and has_direct_sources:
         raise StoreError("invalid_args", "pass either --db or direct source flags, not both")
+    if has_direct_sources:
+        return True, None, _collect_source_inputs(args)
+    db_path = resolve_db_path(args.db, forbid_cwd=False)
+    inputs = [("--db", db_path, "sqlite")]
+    if getattr(args, "filter_config", None):
+        inputs.append(("--filter-config", pathlib.Path(args.filter_config), "file"))
+    return False, db_path, inputs
 
+
+def _load_for_report(args: argparse.Namespace, *, has_direct_sources: bool, db_path: pathlib.Path | None) -> CollectBundle:
     if has_direct_sources:
         fcfg = _load_filter_config(args.filter_config)
-        return collect_events(
+        return collect_bundle(
             reviews_dir=args.reviews_dir,
             intercore_db=args.intercore_db,
             dispatch_receipts=args.dispatch_receipts,
@@ -154,19 +227,45 @@ def _load_for_report(args: argparse.Namespace) -> tuple[list[dict[str, Any]], di
             filter_config=fcfg,
         )
 
-    db_path = resolve_db_path(args.db, forbid_cwd=False)
+    assert db_path is not None
     store = LearningLoopStore(db_path, timeout=args.sqlite_timeout)
-    events = store.read_all_events()
-    return events, {"learning_loop_db": {"status": "ok", "path": str(db_path), "events": len(events)}}, None
+    events, merges, producer_runs, malformed = store.read_bundle()
+    return CollectBundle(
+        events=events,
+        sources={
+            "learning_loop_db": {
+                "status": "ok",
+                "path": str(db_path),
+                "events": len(events),
+                "merges": len(merges),
+                "malformed": len(malformed),
+            }
+        },
+        merges=merges,
+        producer_runs=producer_runs,
+        malformed=malformed,
+    )
 
 
 def cmd_census(args: argparse.Namespace) -> int:
     try:
-        events, sources, merged = _load_for_report(args)
+        has_direct, db_path, inputs = _resolve_report_inputs(args)
+        out_path: pathlib.Path | None = None
+        if args.out is not None:
+            out_path = validate_output_file_path(args.out)
+            validate_no_io_overlap(inputs, [("--out", out_path, "file")])
+        bundle = _load_for_report(args, has_direct_sources=has_direct, db_path=db_path)
     except StoreError as exc:
         return _emit_error(exc.code, str(exc))
 
-    census = build_census(events, sources=sources, merged_work_items=merged, min_rank_n=args.min_rank_n)
+    census = build_census(
+        bundle.events,
+        sources=bundle.sources,
+        merged_work_items=bundle.merges,
+        producer_runs=bundle.producer_runs,
+        malformed=bundle.malformed,
+        min_rank_n=args.min_rank_n,
+    )
     proposals = generate_proposals(census, min_rank_n=args.min_rank_n) if args.include_proposals else None
     if proposals is not None:
         census["proposals"] = proposals
@@ -176,12 +275,11 @@ def cmd_census(args: argparse.Namespace) -> int:
     else:
         text = json.dumps(census, sort_keys=True, indent=2) + "\n"
 
-    if args.out:
-        out_path = pathlib.Path(args.out)
-        if not out_path.is_absolute():
-            return _emit_error("invalid_out_path", f"--out must be an absolute path: {args.out}")
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text, encoding="utf-8")
+    if out_path is not None:
+        try:
+            atomic_write_text(out_path, text)
+        except StoreError as exc:
+            return _emit_error(exc.code, str(exc))
     else:
         sys.stdout.write(text)
     return 0
@@ -189,11 +287,19 @@ def cmd_census(args: argparse.Namespace) -> int:
 
 def cmd_propose(args: argparse.Namespace) -> int:
     try:
-        events, sources, merged = _load_for_report(args)
+        has_direct, db_path, _inputs = _resolve_report_inputs(args)
+        bundle = _load_for_report(args, has_direct_sources=has_direct, db_path=db_path)
     except StoreError as exc:
         return _emit_error(exc.code, str(exc))
 
-    census = build_census(events, sources=sources, merged_work_items=merged, min_rank_n=args.min_rank_n)
+    census = build_census(
+        bundle.events,
+        sources=bundle.sources,
+        merged_work_items=bundle.merges,
+        producer_runs=bundle.producer_runs,
+        malformed=bundle.malformed,
+        min_rank_n=args.min_rank_n,
+    )
     proposals = generate_proposals(census, min_rank_n=args.min_rank_n)
     if args.format == "markdown":
         if not proposals:
