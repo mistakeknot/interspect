@@ -42,8 +42,6 @@ def find_repo_root(start: Path | None = None) -> Path:
 def resolve_db_and_root(
     db_arg: str | None,
     repo_root_arg: str | None,
-    *,
-    need_root_with_db: bool = False,
 ) -> tuple[Path, Path | None]:
     """Resolve DB path and optional project root without CWD or ancestor .clavain fallback."""
     if db_arg:
@@ -51,11 +49,6 @@ def resolve_db_and_root(
         repo_root: Path | None = None
         if repo_root_arg is not None:
             repo_root = resolve_project_root(repo_root_arg)
-        elif need_root_with_db:
-            try:
-                repo_root = resolve_project_root()
-            except ProjectRootError:
-                repo_root = None
         return db_path, repo_root
     repo_root = resolve_project_root(repo_root_arg)
     return default_db_path(repo_root), repo_root

@@ -13,8 +13,9 @@ signal_kind: ``bead_close``
 We read ``.beads/issues.jsonl`` DIRECTLY (one JSON object per line) — never the
 ``bd`` CLI. Beads carry no ``project`` field, so the project is the
 ``.beads/issues.jsonl`` *file* we read; we resolve it from the evidence row's
-``project`` path (a repo path written by the tool-time adapter). The session DB
-itself usually lives in the same project, so we also fall back to the repo root.
+``project`` path (a repo path written by the tool-time adapter). Audit-log rows
+name no project, and nothing we record says reliably which one they came from, so
+they stay pending: the selected project is never used in place of a missing name.
 
 ═══ Matching heuristic (necessarily approximate — stays conservative) ═════════
 
@@ -30,7 +31,7 @@ Rationale: ``started_at`` marks entry into in_progress; the most-recently-
 started not-yet-closed bead is the best single guess for "what was being worked
 on". We deliberately SKIP rather than guess when:
 
-  - the project the skill ran in is not known (pending; see own_sessions),
+  - the row names no project (pending),
   - no ``.beads/issues.jsonl`` is found for the project (pending),
   - no bead has ``started_at <= invocation_ts`` (nothing was active; pending),
   - two or more candidate beads share the same latest ``started_at`` within a
@@ -63,7 +64,6 @@ from _common import (  # noqa: E402
     ProjectRootError,
     SkillEvidence,
     collect_pending,
-    default_db_path,
     log,
     pending_evidence,
     project_path,
@@ -131,31 +131,6 @@ def load_beads(beads_path: Path) -> list[Bead]:
 
 
 # ─── .beads path resolution ──────────────────────────────────────────────────
-
-
-def own_sessions(conn: sqlite3.Connection, repo_root: Path | None) -> set[str]:
-    """Sessions known to have started in repo_root.
-
-    The audit log is shared by all projects and names none, so its rows say only
-    which session they came from. Session start records each session in the
-    selected project's own database, so a session found there belongs to it. A
-    database kept elsewhere can hold several projects' sessions under equal folder
-    names, so it proves nothing, and neither does any database while
-    INTERSPECT_PRIVATE_DB is set.
-    """
-    if repo_root is None or "INTERSPECT_PRIVATE_DB" in os.environ:
-        return set()
-    try:
-        own_db = default_db_path(repo_root)
-        opened = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
-        if not opened or not os.path.samefile(opened, own_db):
-            return set()
-    except (ProjectRootError, OSError):
-        return set()
-    rows = conn.execute(
-        "SELECT session_id FROM sessions WHERE project = ? AND session_id <> ''", (repo_root.name,)
-    )
-    return {row[0] for row in rows}
 
 
 def resolve_beads_path(project: str) -> Path | None:
@@ -239,7 +214,6 @@ def score_bead(
 
 def collect(
     conn: sqlite3.Connection,
-    repo_root: Path | None,
     *,
     dry_run: bool,
     limit: int | None,
@@ -260,11 +234,9 @@ def collect(
 
     # Cache parsed beads per resolved file (many invocations share a project).
     beads_cache: dict[str, list[Bead]] = {}
-    own = own_sessions(conn, repo_root)
 
     def find_answer(ev: SkillEvidence) -> Answer | str:
-        project = ev.project or (str(repo_root) if ev.session_id in own else "")
-        beads_path = resolve_beads_path(project)
+        beads_path = resolve_beads_path(ev.project)
         if beads_path is None:
             return "skipped_no_beads"
         key = str(beads_path)
@@ -309,9 +281,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        db_path, repo_root = resolve_db_and_root(
-            args.db, args.repo_root, need_root_with_db=True
-        )
+        db_path, _ = resolve_db_and_root(args.db, args.repo_root)
     except ProjectRootError as exc:
         log(f"collect_bead_close: {exc}")
         return 1
@@ -324,7 +294,6 @@ def main() -> int:
     try:
         stats = collect(
             conn,
-            repo_root,
             dry_run=args.dry_run,
             limit=args.limit,
             window_days=args.window_days,

@@ -137,14 +137,14 @@ def _bead_project(tmp_path: Path, unanswered: int) -> tuple[Path, sqlite3.Connec
     return project, conn
 
 
-def _collect_beads(conn, project, limit):
-    return collect_bead_close.collect(conn, project, dry_run=False, limit=limit, window_days=7, tie_window_s=60)
+def _collect_beads(conn, limit):
+    return collect_bead_close.collect(conn, dry_run=False, limit=limit, window_days=7, tie_window_s=60)
 
 
 @pytest.mark.parametrize("unanswered,limit", [(200, 200), (205, 200), (450, 200), (30, 1), (0, 1), (30, None)])
 def test_unanswered_rows_do_not_hide_a_later_one(tmp_path, unanswered, limit):
     project, conn = _bead_project(tmp_path, unanswered)
-    stats = _collect_beads(conn, project, limit)
+    stats = _collect_beads(conn, limit)
     assert stats["written"] == 1
     assert conn.execute("SELECT invocation_id FROM skill_signals").fetchall() == [(f"inv-{unanswered}",)]
     # The others stay pending, and may get an answer later.
@@ -216,17 +216,19 @@ def test_linked_beads_do_not_answer_for_the_project_that_links_to_them(tmp_path,
     _invoke(conn, unanswered + 1, "2026-03-01T01:00:00Z", mine)
     conn.commit()
     for _ in range(2):
-        _collect_beads(conn, other, 200)
+        _collect_beads(conn, 200)
     stored = [row[0] for row in conn.execute("SELECT invocation_id FROM skill_signals")]
     # A hard link has no original, so neither name is trusted.
     assert stored == ([] if linked == "hard" else [f"inv-{unanswered}"])
     assert f"inv-{unanswered + 1}" in [ev.invocation_id for ev in _common.pending_evidence(conn, "bead_close")]
 
 
-def _audit_projects(tmp_path, monkeypatch, *, shared, unanswered):
-    """Projects x/same and y/same. Only y has beads. Each starts one session, and the
-    common audit log holds one skill call from each, which names no project."""
-    monkeypatch.delenv("INTERSPECT_PRIVATE_DB", raising=False)
+@pytest.mark.parametrize("unanswered", [0, 200])
+@pytest.mark.parametrize("storage", ["own", "private", "other project's own"])
+def test_audit_rows_get_no_beads_because_they_name_no_project(tmp_path, storage, unanswered):
+    """Projects x/same and y/same each start a session and make one skill call. Only y
+    has beads. The audit log names no project, so no way of selecting a project may
+    answer either call. A call that does name y is still answered."""
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True)
     calls = [("2026-01-01T00:00:00Z", f"old-{n}", "unknown") for n in range(unanswered)]
@@ -234,68 +236,65 @@ def _audit_projects(tmp_path, monkeypatch, *, shared, unanswered):
     (home / ".claude/audit.log").write_text("".join(
         json.dumps({"ts": ts, "tool": "Skill", "name": name, "session_id": session, "exit_code": 0}) + "\n"
         for ts, name, session in calls))
-    if shared:
-        (tmp_path / "private").mkdir(mode=0o700)
-        monkeypatch.setenv("INTERSPECT_PRIVATE_DB", str(tmp_path / "private/interspect.db"))
     roots = {key: tmp_path / key / "same" for key in "xy"}
-    for key, root in roots.items():
+    dbs = {key: root / DB for key, root in roots.items()}
+    for root in roots.values():
         root.mkdir(parents=True)
-        env = _env(tmp_path, root) | {"HOME": str(home)}
-        if shared:
-            env["INTERSPECT_PRIVATE_DB"] = os.environ["INTERSPECT_PRIVATE_DB"]
-        db = tmp_path / "private/interspect.db" if shared else root / DB
+    if storage == "private":
+        dbs = dict.fromkeys("xy", tmp_path / "private/interspect.db")
+    elif storage == "other project's own":
+        dbs["x"] = dbs["y"]
+    envs = {}
+    for key, root in roots.items():
+        envs[key] = {k: v for k, v in _env(tmp_path, root).items() if k != "INTERSPECT_PRIVATE_DB"} | {"HOME": str(home)}
+        if dbs[key] != root / DB:
+            dbs[key].parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dbs[key].parent.chmod(0o700)
+            envs[key]["INTERSPECT_PRIVATE_DB"] = str(dbs[key])
+    for key, root in roots.items():
         for command in (
             ["bash", "-c", 'source "$0/hooks/lib-interspect.sh"; _interspect_ensure_db; '
              'name=$(_interspect_project_name); sqlite3 "$_INTERSPECT_DB" "INSERT OR IGNORE INTO sessions '
              "(session_id, start_ts, project) VALUES ('$1', '2026-03-01T00:30:00Z', '$name')\"",
              str(ROOT), f"session-{key}"],
-            [sys.executable, str(ROOT / "scripts/ingest-skill-audit.py"), "--db", str(db)],
+            [sys.executable, str(ROOT / "scripts/ingest-skill-audit.py"), "--db", str(dbs[key])],
         ):
-            subprocess.run(command, cwd=root, env=env, check=True, capture_output=True)
+            subprocess.run(command, cwd=root, env=envs[key], check=True, capture_output=True)
     (roots["y"] / ".beads").mkdir()
     (roots["y"] / ".beads/issues.jsonl").write_text(json.dumps({
         "id": "y-only", "status": "closed", "started_at": "2026-03-01T00:00:00Z",
         "updated_at": "2026-03-01T03:00:00Z", "closed_at": "2026-03-01T03:00:00Z"}) + "\n")
-    return roots
-
-
-def _answered(conn):
-    return [row[0] for row in conn.execute(
-        "SELECT e.source FROM skill_signals s JOIN evidence e ON e.source_event_id = s.invocation_id"
-        " WHERE s.signal_kind = 'bead_close'")]
-
-
-@pytest.mark.parametrize("unanswered", [0, 200])
-def test_audit_row_is_answered_only_by_the_project_of_its_session(tmp_path, monkeypatch, unanswered):
-    roots = _audit_projects(tmp_path, monkeypatch, shared=False, unanswered=unanswered)
-    for key, expected in (("y", ["from-y"]), ("x", [])):
-        conn = sqlite3.connect(roots[key] / DB)
+    for db in set(dbs.values()):
+        conn = sqlite3.connect(db)
         assert conn.execute("SELECT count(*) FROM evidence WHERE project = ''").fetchone()[0] == unanswered + 2
-        for _ in range(2):
-            _collect_beads(conn, roots[key], 200)
-        assert _answered(conn) == expected
-        # Another project's root proves nothing about this database's sessions.
-        _collect_beads(conn, roots["y" if key == "x" else "x"], 200)
-        _collect_beads(conn, None, 200)
-        assert _answered(conn) == expected
+        _invoke(conn, "named", "2026-03-01T01:00:00Z", roots["y"])
+        conn.commit()
+        for key, root in roots.items():
+            selections = [["--db", str(db)], ["--db", str(db), "--repo-root", str(root)]]
+            if db == root / DB:
+                selections.append([])  # without --db the script reads the project's own database
+            for select in selections:
+                subprocess.run([sys.executable, str(ROOT / "scripts/signals/collect_bead_close.py"), *select],
+                               cwd=root, env=envs[key], check=True, capture_output=True)
+        answered = conn.execute("SELECT invocation_id FROM skill_signals WHERE signal_kind = 'bead_close'").fetchall()
+        assert answered == [("inv-named",)]
+        assert len(_common.pending_evidence(conn, "bead_close")) == unanswered + 2
 
 
-@pytest.mark.parametrize("unanswered", [0, 200])
-def test_audit_rows_in_a_shared_database_stay_pending(tmp_path, monkeypatch, unanswered):
-    roots = _audit_projects(tmp_path, monkeypatch, shared=True, unanswered=unanswered)
-    conn = sqlite3.connect(tmp_path / "private/interspect.db")
-    assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 2
-    for root in (*roots.values(), *roots.values()):
-        _collect_beads(conn, root, 200)
-    assert _answered(conn) == []
-    assert len(_common.pending_evidence(conn, "bead_close")) == unanswered + 2
+def test_a_named_project_is_answered_without_a_sessions_table(tmp_path):
+    project, conn = _bead_project(tmp_path, 0)
+    conn.execute("DROP TABLE sessions")
+    conn.commit()
+    subprocess.run([sys.executable, str(ROOT / "scripts/signals/collect_bead_close.py")],
+                   cwd=project, env=_env(tmp_path, project), check=True, capture_output=True)
+    assert conn.execute("SELECT invocation_id FROM skill_signals").fetchall() == [("inv-0",)]
 
 
 def test_broken_bead_lines_do_not_hide_the_others(tmp_path):
     project, conn = _bead_project(tmp_path, 0)
     beads = project / ".beads/issues.jsonl"
     beads.write_text('[]\n{"id": 1\n{"id":"x-2","status":"closed","started_at":5}\nnull\n' + beads.read_text())
-    assert _collect_beads(conn, project, 200)["written"] == 1
+    assert _collect_beads(conn, 200)["written"] == 1
 
 
 def test_token_rows_without_a_session_do_not_hide_a_later_one(tmp_path, monkeypatch):
