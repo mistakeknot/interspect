@@ -80,6 +80,16 @@ def validate_project_root(raw: str | os.PathLike[str]) -> Path:
         raise ProjectRootError(
             f"refused project root {text!r}: run inside a git repository or set CLAUDE_PROJECT_DIR"
         )
+    if ".." in text.split("/"):
+        # Settle ".." after a link once, as the shell resolver does, so that no
+        # later step can read the path another way.
+        try:
+            resolved = str(Path(text).resolve(strict=True))
+        except (OSError, RuntimeError):
+            resolved = ""
+        if is_refused_root(resolved):
+            raise ProjectRootError(f"refused project root {text!r}: cannot resolve '..'")
+        text = resolved
     return Path(_strip_trailing_slashes(text))
 
 

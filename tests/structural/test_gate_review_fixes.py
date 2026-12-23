@@ -308,7 +308,7 @@ def test_m2_event_producers_preserve_classification(db, producer, flag):
         kernel.parent.mkdir(exist_ok=True)
         kernel.touch()
         result = shell(db, 'payload="$1"; ic() { case "$*" in '
-                       '*"cursor list"*) printf \'interspect-consumer\\t{"phase":0}\\n\' ;; '
+                       '*"state get cursor"*) echo \'{"phase":0,"dispatch":0}\' ;; '
                        '*) printf "%s\\n" "$payload" ;; esac; }; '
                        '_interspect_consume_review_events() { :; }; '
                        '_interspect_consume_interlab_mutations() { :; }; '

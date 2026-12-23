@@ -66,16 +66,12 @@ DISPATCH_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'age
 # opt-in (INTERSPECT_SIGNED_RECEIPTS=1) so the action_receipts table may not
 # exist. Verify integrity with `ic receipt verify --since=30d`.
 SIGNED_RECEIPTS="0"
-INTERCORE_DB_PATH="${INTERCORE_DB:-}"
-if [[ -z "$INTERCORE_DB_PATH" ]] && ROOT=$(_interspect_project_root 2>/dev/null); then
-    INTERCORE_DB_PATH="${ROOT}/.clavain/intercore.db"
-fi
-if [[ -n "$INTERCORE_DB_PATH" && -f "$INTERCORE_DB_PATH" ]]; then
-    SIGNED_RECEIPTS=$(sqlite3 "$INTERCORE_DB_PATH" "SELECT COUNT(*) FROM action_receipts WHERE agent_id LIKE 'sylveste://agent/interspect%';" 2>/dev/null || echo "0")
+if _interspect_kernel_ready 2>/dev/null && ROOT=$(_interspect_project_root 2>/dev/null); then
+    SIGNED_RECEIPTS=$(sqlite3 "${ROOT}/.clavain/intercore.db" "SELECT COUNT(*) FROM action_receipts WHERE agent_id LIKE 'sylveste://agent/interspect%';" 2>/dev/null || echo "0")
 fi
 
-# The session hook is silent, so say here when it has no kernel evidence to read.
-_interspect_kernel_ready || true
+# The session hook is silent, so say here when it reads no kernel evidence and why.
+_interspect_kernel_report
 
 # Top agents by evidence count
 TOP_AGENTS=$(sqlite3 -separator ' | ' "$DB" "SELECT source, COUNT(*) as cnt, COUNT(DISTINCT session_id) as sessions FROM evidence GROUP BY source ORDER BY cnt DESC LIMIT 10;")

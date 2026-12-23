@@ -133,16 +133,21 @@ set, otherwise the git repository root. It never walks ancestor `.clavain`
 directories, never falls back to the current working directory, and refuses `/`,
 shared temp directories (`/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`,
 `/dev/shm`), symlinks to them, non-directories, a relative `CLAUDE_PROJECT_DIR`,
-and paths that contain a newline. Callers must handle failure without
-constructing paths such as `/.clavain/...`.
+and paths that contain a newline. A path containing `..` is resolved to its real
+folder first, because after a link `..` can name two different folders. Callers
+must handle failure without constructing paths such as `/.clavain/...`.
 
 - **Git:** call it through `_interspect_git -C "$root"`, never plain `git`.
   Inherited variables such as `GIT_DIR` override `-C`, so the wrapper clears them.
 - **Kernel (`ic`):** call it through `_interspect_ic`, never plain `ic`, which
   would pick a database at or above the current directory. A project without its
-  own `.clavain/intercore.db` gets no kernel reads or cursor changes. Hooks skip
-  it silently; `_interspect_kernel_ready` prints the reason, and
-  `/interspect:interspect-status` shows it.
+  own `.clavain/intercore.db`, or that reaches it through a symbolic link, gets no
+  kernel reads or cursor changes. A stored position that `ic` could not read also
+  pauses that source, because `ic` would start again from 0 and repeat old events.
+  Hooks do this silently; `/interspect:interspect-status` shows the reason
+  (`_interspect_kernel_report`).
+- **`clavain-cli`:** it works on `$CLAVAIN_DIR/interspect`, so set `CLAVAIN_DIR` to
+  the selected project's `.clavain`.
 
 Explicit overrides keep their documented behavior: `INTERSPECT_PRIVATE_DB`
 redirects hook/library evidence storage, `INTERSPECT_DB` overrides the ledger

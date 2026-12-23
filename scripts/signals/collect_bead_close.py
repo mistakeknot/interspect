@@ -131,19 +131,16 @@ def load_beads(beads_path: Path) -> list[Bead]:
 def resolve_beads_path(project: str, repo_root: Path | None) -> Path | None:
     """Find a project's .beads/issues.jsonl.
 
-    The evidence ``project`` is a repo path string. Try it first, then the
-    interspect repo_root (sessions usually run in-project). Returns the first
-    existing path, else None.
+    The evidence ``project`` is a repo path string, and only that project's beads
+    can answer for the row. repo_root is used only when the row names no project.
+    Returns None, which leaves the row pending, when the file is missing or the
+    name is not an absolute path (it would depend on the current directory).
     """
-    candidates: list[Path] = []
-    if project:
-        candidates.append(Path(os.path.expanduser(project)) / ".beads" / "issues.jsonl")
-    if repo_root is not None:
-        candidates.append(repo_root / ".beads" / "issues.jsonl")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    root = Path(os.path.expanduser(project)) if project else repo_root
+    if root is None or not root.is_absolute():
+        return None
+    path = root / ".beads" / "issues.jsonl"
+    return path if path.is_file() else None
 
 
 # ─── Attribution heuristic ───────────────────────────────────────────────────

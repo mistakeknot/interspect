@@ -122,7 +122,8 @@ _interspect_is_refused_root() {
         trimmed="${trimmed%/}"
     done
 
-    if resolved=$(cd -- "$trimmed" 2>/dev/null && pwd -P); then
+    # -P follows links before "..", as opening a file does.
+    if resolved=$(CDPATH="" cd -P -- "$trimmed" 2>/dev/null && pwd -P); then
         :
     else
         resolved="$trimmed"
@@ -181,6 +182,13 @@ _interspect_project_root() {
     # A relative path would select a project by the CWD.
     [[ "$root" == /* ]] || return 1
     _interspect_is_refused_root "$root" && return 1
+    # After a link, ".." means one folder to a file read and another to a plain
+    # `cd`. Settle on the one that file reads use.
+    if [[ "$root/" == */../* ]]; then
+        root=$(CDPATH="" cd -P -- "$root" 2>/dev/null && pwd -P && printf x) || return 1
+        root="${root%$'\n'x}"
+        [[ "$root" != *$'\n'* ]] || return 1
+    fi
     while [[ "$root" == */ && "$root" != "/" ]]; do
         root="${root%/}"
     done
@@ -225,6 +233,11 @@ _interspect_kernel_ready() {
         echo "interspect: kernel evidence skipped: no project root" >&2
         return 1
     fi
+    # A linked kernel is another project's: reading it would move that project's cursor.
+    if [[ -L "$root/.clavain" || -L "$root/.clavain/intercore.db" ]]; then
+        echo "interspect: kernel evidence skipped: the selected project's .clavain/intercore.db is reached through a symbolic link" >&2
+        return 1
+    fi
     if [[ ! -f "$root/.clavain/intercore.db" ]]; then
         echo "interspect: kernel evidence skipped: the selected project has no .clavain/intercore.db" >&2
         return 1
@@ -242,22 +255,56 @@ _interspect_ic() {
     root=$(_interspect_project_root) || return 125
     (
         _interspect_clear_git_env || exit 125
-        CDPATH="" cd -- "$root" >/dev/null 2>&1 || exit 125
+        CDPATH="" cd -P -- "$root" >/dev/null 2>&1 || exit 125
         ic --db=.clavain/intercore.db "$@"
     )
 }
 
+# Succeeds when ic can read the whole event position on stdin. If any part is
+# invalid, ic silently starts every source again from 0. It matches names without
+# regard to case and takes whole numbers only, so 1.0 is invalid. A source missing
+# from an older position counts as 0, but phase and dispatch have always been there.
+_interspect_event_position_valid() {
+    python3 -c '
+import json, sys
+
+SOURCES = {"phase", "dispatch", "interspect", "discovery", "review", "coordination"}
+
+class Pairs(list):
+    pass
+
+def refuse(value):
+    raise ValueError(value)
+
+try:
+    position = json.loads(sys.stdin.buffer.read().decode("utf-8"),
+                          object_pairs_hook=Pairs, parse_constant=refuse)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(position, Pairs):
+    sys.exit(1)
+known = [(k.casefold(), v) for k, v in position if k.casefold() in SOURCES]
+valid = all(type(v) is int and 0 <= v < 2**63 for _, v in known)
+sys.exit(0 if valid and {"phase", "dispatch"} <= {k for k, _ in known} else 1)
+' 2>/dev/null
+}
+
+# Read-only. Returns 0 if the kernel event cursor is readable, 1 if it was never
+# registered, 2 if it cannot be read or is invalid.
+_interspect_event_cursor_state() {
+    local position rc=0
+    position=$(_interspect_ic state get cursor interspect-consumer 2>/dev/null) || rc=$?
+    [[ "$rc" -ne 1 ]] || return 1
+    [[ "$rc" -eq 0 ]] && _interspect_event_position_valid <<< "$position" || return 2
+}
+
 # Registers the durable kernel event cursor if the project's kernel lacks it.
-# Registering resets the position to 0, so an unreadable list must not trigger it.
+# Registering resets the position to 0, so an unreadable one must not trigger it.
 # Fails when no registered cursor with a readable position can be confirmed.
 _interspect_ensure_kernel_cursor() {
-    local cursors name position
-    cursors=$(_interspect_ic events cursor list 2>/dev/null) || return 1
-    while IFS=$'\t' read -r name position; do
-        [[ "$name" == "interspect-consumer" ]] || continue
-        jq -e '.phase | type == "number"' <<< "$position" >/dev/null 2>&1
-        return
-    done <<< "$cursors"
+    local rc=0
+    _interspect_event_cursor_state || rc=$?
+    [[ "$rc" -eq 1 ]] || return "$rc"
     _interspect_ic events cursor register interspect-consumer --durable >/dev/null 2>&1
 }
 
@@ -267,8 +314,22 @@ _interspect_kernel_cursor_get() {
     local value rc=0
     value=$(_interspect_ic state get "$1" "global" 2>/dev/null) || rc=$?
     [[ "$rc" -eq 1 ]] && { value=0; rc=0; }
-    [[ "$rc" -eq 0 && "$value" =~ ^[0-9]+$ ]] || return 1
+    [[ "$rc" -eq 0 && "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
     printf '%s\n' "$value"
+}
+
+# Prints on stderr why kernel evidence is not being read, if it is not. Read-only.
+_interspect_kernel_report() {
+    local rc=0 key
+    _interspect_kernel_ready || return 0
+    _interspect_event_cursor_state || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        echo "interspect: kernel events paused: the position 'interspect-consumer' cannot be read" >&2
+    fi
+    for key in interspect-disagreement-review-cursor interspect-interlab-mutation-cursor; do
+        _interspect_kernel_cursor_get "$key" >/dev/null ||
+            echo "interspect: evidence paused: the position '$key' cannot be read" >&2
+    done
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -2772,15 +2833,31 @@ _interspect_check_canaries() {
 
 # ─── Kernel Event Consumer ───────────────────────────────────────────────────
 
-# Consume kernel events (phase/dispatch) from intercore event store (one-shot batch).
-# Called at session start to catch up on events since last session.
-# Uses ic events tail with --consumer for automatic cursor tracking.
+# Consume the project's kernel, review and interlab evidence (one-shot batch).
+# Called at session start to catch up on events since last session. Each source has
+# its own position, so one that is empty or unreadable does not hold up the others.
+# If evidence cannot be stored, the rest wait: reading them would lose them.
 # Args: $1=session_id
 _interspect_consume_kernel_events() {
     local session_id="$1"
 
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 0
+
+    _interspect_consume_event_stream "$session_id" || return $?
+
+    # Poll review events via separate query (not in UNION ALL)
+    _interspect_consume_review_events || true
+
+    # Poll interlab mutation outcomes (separate SQLite store, not the ic bus)
+    _interspect_consume_interlab_mutations "$session_id" || true
+}
+
+# Consume phase/dispatch events. Uses ic events tail with --consumer for automatic
+# cursor tracking. Fails only when an event cannot be stored.
+# Args: $1=session_id
+_interspect_consume_event_stream() {
+    local session_id="$1"
 
     # ic reads from event 0 when it cannot read the cursor, which would ingest old
     # rows twice, so confirm the cursor first.
@@ -2798,12 +2875,6 @@ _interspect_consume_kernel_events() {
         request=$(printf '%s' "$line" | python3 "$_INTERSPECT_GATE_MODULE" kernel-event "$session_id") || continue
         _interspect_gate_insert "$request" "$request" || return $?
     done <<< "$events_json"
-
-    # Poll review events via separate query (not in UNION ALL)
-    _interspect_consume_review_events || true
-
-    # Poll interlab mutation outcomes (separate SQLite store, not the ic bus)
-    _interspect_consume_interlab_mutations "$session_id" || true
 }
 
 # Process a disagreement_resolved event from the kernel review_events table.
@@ -3330,7 +3401,7 @@ _interspect_classify_session_source() {
     # Check if working on interspect itself (via bead title)
     if [[ -n "$bead_id" ]] && command -v bd &>/dev/null; then
         local title root
-        title=$(root=$(_interspect_project_root) && CDPATH="" cd -- "$root" >/dev/null && bd show "$bead_id" 2>/dev/null | head -1) || title=""
+        title=$(root=$(_interspect_project_root) && CDPATH="" cd -P -- "$root" >/dev/null && bd show "$bead_id" 2>/dev/null | head -1) || title=""
         if [[ "$title" == *"[interspect]"* ]] || [[ "$title" == *"[Interspect]"* ]]; then
             echo "self-building"
             return 0
@@ -4020,7 +4091,10 @@ _interspect_auto_calibrate() {
     # Keep collection active, but do not feed isolated evidence into policy.
     [[ "${INTERSPECT_PRIVATE_DB+x}" == x ]] && return 0
     command -v clavain-cli >/dev/null 2>&1 || return 0
-    clavain-cli interspect-calibrate-thresholds --window-days=30 2>/dev/null || true
+    # clavain-cli reads and writes $CLAVAIN_DIR/interspect, by default under $HOME.
+    local root
+    root=$(_interspect_project_root) || return 0
+    CLAVAIN_DIR="$root/.clavain" clavain-cli interspect-calibrate-thresholds --window-days=30 2>/dev/null || true
 
     # Review phase calibration
     # Writes review-phase-calibration.yaml when >=20 review_phase_outcome events per phase exist.

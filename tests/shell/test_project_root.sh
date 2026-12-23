@@ -700,6 +700,61 @@ for project in "" "$TEST_DIR/names/"$'x\n' "names/x"; do
     assert_eq "refused root prints nothing" "$got" ""
 done
 
+# The kernel follows a link before "..", while a plain `cd` drops the link's name.
+# For B/link/.. (link -> A/sub) the first gives A and the second gives B.
+DA="$TEST_DIR/dots-a"; DB_="$TEST_DIR/dots-b"
+make_repo "$DA" a; make_repo "$DB_" b
+mkdir -p "$DA/sub"; ln -s "$DA/sub" "$DB_/link"
+root_of() {
+    (
+        cd "$DB_"
+        export CLAUDE_PROJECT_DIR="$1"
+        source "$REPO_ROOT/hooks/lib-interspect.sh"
+        _interspect_project_root && _interspect_project_name
+    )
+}
+py_root_of() {
+    (cd "$DB_" && CLAUDE_PROJECT_DIR="$1" PYTHONPATH="$REPO_ROOT/scripts" \
+        python3 -c 'import project_root; print(project_root.resolve_project_root())' 2>/dev/null)
+}
+assert_eq "a link followed by .. gives the folder that files are read from" "$(root_of "$DB_/link/..")" "$DA"$'\n'"dots-a"
+assert_eq "Python gives the same folder" "$(py_root_of "$DB_/link/..")" "$DA"
+ln -s /tmp "$DB_/tmp-link"
+mkdir -p "$TEST_DIR/dots-x"
+for project in "$DB_/tmp-link/." "$DB_/missing/.."; do
+    rc=0; root_of "$project" >/dev/null || rc=$?
+    assert_fail "shell refuses ${project##*/dots-b/}" "$rc"
+    rc=0; py_root_of "$project" >/dev/null || rc=$?
+    assert_fail "Python refuses ${project##*/dots-b/}" "$rc"
+done
+
+echo "=== 11b. Session end calibrates only the selected project ==="
+mkdir -p "$TEST_DIR/fake-bin"
+cat > "$TEST_DIR/fake-bin/clavain-cli" <<'SH'
+#!/usr/bin/env bash
+printf '%s|%s\n' "${CLAVAIN_DIR-unset}" "$*" >> "$CALIBRATE_LOG"
+SH
+chmod +x "$TEST_DIR/fake-bin/clavain-cli"
+export CALIBRATE_LOG="$TEST_DIR/calibrate.log"
+calibrate() {
+    : > "$CALIBRATE_LOG"
+    (
+        cd "$1"
+        unset INTERSPECT_PRIVATE_DB CLAUDE_PROJECT_DIR
+        [[ -z "$2" ]] || export CLAUDE_PROJECT_DIR="$2"
+        [[ -z "${3:-}" ]] || export INTERSPECT_PRIVATE_DB="$3"
+        export CLAVAIN_DIR="$DB_/.clavain" HOME="$TEST_DIR/home" PATH="$TEST_DIR/fake-bin:$PATH"
+        source "$REPO_ROOT/hooks/lib-interspect.sh"
+        _interspect_auto_calibrate
+    ) >/dev/null 2>&1
+    cat "$CALIBRATE_LOG"
+}
+assert_eq "calibration reads and writes the selected project, not an inherited CLAVAIN_DIR" \
+    "$(calibrate "$DB_" "$DA")" "$DA/.clavain|interspect-calibrate-thresholds --window-days=30"
+mkdir -p "$TEST_DIR/no-project"
+assert_eq "without a project nothing is calibrated" "$(calibrate "$TEST_DIR/no-project" "")" ""
+assert_eq "a private database is not calibrated" "$(calibrate "$DB_" "$DA" "$TEST_DIR/private.db")" ""
+
 if (( HAVE_IC )); then
     echo "=== 12. The session hook uses only the selected project's kernel ==="
     CURSOR=interspect-consumer
@@ -792,12 +847,120 @@ if (( HAVE_IC )); then
     assert_eq "an unreadable kernel gives no evidence" "$(evidence "$KD" 1=1)" "0"
     assert_eq "an unreadable kernel file is left as it was" "$(cat "$KD/.clavain/intercore.db")" "not a database"
 
-    # A position that cannot be read: starting again from 0 would repeat rows.
+    # What /interspect:interspect-status prints about the kernel, and its receipt count.
+    status_err() {
+        (
+            cd "$KB"
+            export CLAUDE_PROJECT_DIR="$1" HOME="$TEST_DIR/home" INTERCORE_DB="${2:-}"
+            unset INTERSPECT_PRIVATE_DB
+            source "$REPO_ROOT/hooks/lib-interspect.sh"
+            _interspect_ensure_db
+            DB=$(_interspect_db_path)
+            eval "$(extract_bash_block "$REPO_ROOT/commands/interspect-status.md" "SIGNED_RECEIPTS=")" >/dev/null
+            printf 'receipts=%s\n' "$SIGNED_RECEIPTS" >&2
+        ) 2>&1 >/dev/null
+    }
+
+    session_hook "$KB" "$DB_/link/.." k-dots
+    assert_eq "a root through a link and .. never uses the kernel beside the link" "$(cursors "$DB_" 2>/dev/null)" ""
+    RUN_DA=$(kernel_project "$DA" find-da); RUN_DB=$(kernel_project "$DB_" find-db)
+    session_hook "$DB_" "$DB_/link/.." k-dots2
+    assert_eq "that root gets its own kernel events" "$(evidence "$DA" "context LIKE '%$RUN_DA%'")" "1"
+    assert_eq "that root gets none of the other project's" "$(evidence "$DA" "context LIKE '%$RUN_DB%' OR context LIKE '%find-db%'")" "0"
+    assert_eq "the other project's cursors do not move" "$(cursors "$DB_")" ""
+
+    # A kernel reached through a link belongs to another project.
+    KL="$TEST_DIR/kern-link"; KM="$TEST_DIR/kern-linked-dir"
+    make_repo "$KL" l; make_repo "$KM" m
+    mkdir -p "$KL/.clavain"; ln -s "$DB_/.clavain/intercore.db" "$KL/.clavain/intercore.db"
+    ln -s "$DB_/.clavain" "$KM/.clavain"
+    for project in "$KL" "$KM"; do
+        session_hook "$project" "$project" k-link
+        assert_eq "no cursor is set through ${project##*/}" "$(cursors "$DB_")" ""
+        assert_eq "no event is read through ${project##*/}" "$(evidence "$project" "context LIKE '%$RUN_DB%' OR context LIKE '%find-db%'")" "0"
+        [[ "$(status_err "$project")" == *"kernel evidence skipped"*"symbolic link"* ]]
+        assert_ok "interspect-status says the kernel is linked (${project##*/})" "$?"
+    done
+
+    # Receipts are counted in the project's own kernel, whatever INTERCORE_DB says.
+    RECEIPT_COLUMNS=$(sqlite3 "$KB/.clavain/intercore.db" "SELECT COUNT(*) FROM pragma_table_info('action_receipts');")
+    if [[ "$RECEIPT_COLUMNS" == 0 ]]; then
+        sqlite3 "$KB/.clavain/intercore.db" "CREATE TABLE action_receipts (agent_id TEXT);"
+        sqlite3 "$KB/.clavain/intercore.db" "INSERT INTO action_receipts VALUES ('sylveste://agent/interspect');"
+        FOREIGN="$KB/.clavain/intercore.db"
+    else
+        FOREIGN="$TEST_DIR/receipts.db"
+        sqlite3 "$FOREIGN" "CREATE TABLE action_receipts (agent_id TEXT); INSERT INTO action_receipts VALUES ('sylveste://agent/interspect');"
+    fi
+    [[ "$(status_err "$KA" "$FOREIGN")" == *"receipts=0"* ]]
+    assert_ok "receipts from another kernel are not counted" "$?"
+    [[ "$(status_err "$KL" "$FOREIGN")" == *"receipts=0"* ]]
+    assert_ok "receipts are not counted through a linked kernel" "$?"
+
+    [[ "$(status_err "$KA")" != *"paused"* ]]
+    assert_ok "interspect-status reports no pause for healthy cursors" "$?"
+
+    # A position that ic cannot read makes it start again from 0, which repeats rows.
+    KDB="$KA/.clavain/intercore.db"
+    set_event_cursor() { sqlite3 "$KDB" "UPDATE state SET payload='$1' WHERE scope_id='$CURSOR';"; }
+    get_event_cursor() { sqlite3 "$KDB" "SELECT payload FROM state WHERE scope_id='$CURSOR';"; }
+    GOOD_CURSOR=$(get_event_cursor)
+    before=$(evidence "$KA" "source LIKE 'kernel-%'")
+    n=0
+    for bad in 'garbage' '[]' 'null' '{}' '{"phase":0}' '{"phase":1,"dispatch":"oops"}' '{"phase":0.5,"dispatch":0}' \
+        '{"phase":1.0,"dispatch":0}' '{"phase":-1,"dispatch":0}' '{"phase":1,"dispatch":true}' \
+        '{"phase":1,"dispatch":null}' '{"phase":9223372036854775808,"dispatch":0}' \
+        '{"phase":1,"dispatch":0,"review":"x"}' '{"phase":1,"PHASE":-1,"dispatch":0}' \
+        '{"phase":1,"phase":"x","phase":1,"dispatch":0}' '{"phase":1,"dispatch":0,"other":NaN}' \
+        $'{"phase":1,\n"dispatch":"x"}'; do
+        set_event_cursor "$bad"
+        session_hook "$KA" "$KA" "k-bad$((++n))"
+        assert_eq "position $bad ingests nothing again" "$(evidence "$KA" "source LIKE 'kernel-%'")" "$before"
+        assert_eq "position $bad is kept" "$(get_event_cursor)" "$bad"
+    done
+    [[ "$(status_err "$KA")" == *"kernel events paused"*"$CURSOR"* ]]
+    assert_ok "interspect-status says that event reading is paused" "$?"
+    assert_eq "interspect-status leaves the position alone" "$(get_event_cursor)" "$bad"
+
+    # The three sources are read independently: this one's position is still fine.
+    emit_review() {
+        kernel "$KA" events emit --source=review --type=disagreement_resolved \
+            --context='{"finding_id":"'"$1"'","agents":{"fd-safety":"high","fd-quality":"low"},"resolution":"discarded","dismissal_reason":"agent_wrong","chosen_severity":"low","impact":"decision_changed"}' >/dev/null
+    }
+    MUT="$TEST_DIR/mutations.db"
+    sqlite3 "$MUT" "CREATE TABLE mutations (id INTEGER PRIMARY KEY, task_type TEXT, hypothesis TEXT, quality_signal REAL, campaign_id TEXT, created_at TEXT, is_new_best INTEGER);
+        INSERT INTO mutations VALUES (1,'speed','h1',0.5,'c','2026-01-01',1);"
+    emit_review find-late
+    session_hook "$KA" "$KA" k-indep "INTERLAB_MUTATIONS_DB=$MUT"
+    assert_eq "review events are read while the event position is unreadable" "$(evidence "$KA" "context LIKE '%find-late%'")" "1"
+    assert_eq "interlab results are read while the event position is unreadable" "$(evidence "$KA" "source='interlab:speed'")" "1"
+
+    set_event_cursor "$GOOD_CURSOR"
+    session_hook "$KA" "$KA" k-drain
+    sqlite3 "$MUT" "INSERT INTO mutations VALUES (2,'speed','h2',0.6,'c','2026-01-02',1);"
+    session_hook "$KA" "$KA" k-quiet "INTERLAB_MUTATIONS_DB=$MUT"
+    assert_eq "interlab results are read when there is no kernel event" "$(evidence "$KA" "source='interlab:speed'")" "2"
+    # A review event also appears in the event stream, so count only its per-agent row.
+    emit_review find-later
+    session_hook "$KA" "$KA" k-review
+    assert_eq "a review event is stored once for its agent" "$(evidence "$KA" "source_table='review_events' AND context LIKE '%find-later%'")" "1"
+
+    # Cursors written before a kernel gained a new event source lack its field.
+    set_event_cursor "$(jq -c '{phase,dispatch}' <<< "$GOOD_CURSOR")"
     before=$(evidence "$KA" 1=1)
-    sqlite3 "$KA/.clavain/intercore.db" "UPDATE state SET payload='garbage' WHERE scope_id='$CURSOR';"
-    session_hook "$KA" "$KA" k9
-    assert_eq "a garbled event cursor ingests nothing again" "$(evidence "$KA" 1=1)" "$before"
-    assert_eq "a garbled event cursor is not reset" "$(kernel "$KA" events cursor list)" "$CURSOR"$'\t'"garbage"
+    session_hook "$KA" "$KA" k-old
+    [[ "$(status_err "$KA")" != *"paused"* ]]
+    assert_ok "a position from an older kernel is accepted" "$?"
+
+    for key in "$REVIEW_CURSOR" interspect-interlab-mutation-cursor; do
+        saved=$(sqlite3 "$KDB" "SELECT payload FROM state WHERE key='$key';")
+        sqlite3 "$KDB" "UPDATE state SET payload='\"oops\"' WHERE key='$key';"
+        [[ "$(status_err "$KA")" == *"paused"*"$key"* ]]
+        assert_ok "interspect-status names the unreadable $key" "$?"
+        sqlite3 "$KDB" "UPDATE state SET payload='$saved' WHERE key='$key';"
+    done
+
+    before=$(evidence "$KA" 1=1)
     sqlite3 "$KA/.clavain/intercore.db" "ALTER TABLE state RENAME TO state_gone;"
     session_hook "$KA" "$KA" k10
     assert_eq "unreadable cursors ingest nothing again" "$(evidence "$KA" 1=1)" "$before"
