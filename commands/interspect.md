@@ -32,8 +32,8 @@ Also query the Intercore kernel's `interspect_events` table for corrections that
 
 ```bash
 KERNEL_COUNT=0
-if command -v ic &>/dev/null; then
-    KERNEL_EVENTS=$(ic interspect query --limit=200 2>/dev/null) || KERNEL_EVENTS=""
+if declare -F _interspect_ic >/dev/null 2>&1 && _interspect_kernel_ready; then
+    KERNEL_EVENTS=$(_interspect_ic interspect query --limit=200 2>/dev/null) || KERNEL_EVENTS=""
     if [[ -n "$KERNEL_EVENTS" ]]; then
         KERNEL_COUNT=$(echo "$KERNEL_EVENTS" | wc -l)
     fi

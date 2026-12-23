@@ -31,6 +31,17 @@ DB=$(_interspect_db_path)
 ## Delegation Stats
 
 ```bash
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
+
 echo "Delegation Status"
 echo "================="
 echo ""
@@ -122,10 +133,13 @@ echo ""
 
 # ─── Calibration File Status ─────────────────────────────────────────────────
 
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-CALIB_FILE="${ROOT}/.clavain/interspect/delegation-calibration.json"
+ROOT=$(_interspect_project_root 2>/dev/null) || ROOT=""
+CALIB_FILE=""
+if CALIB_DB=$(_interspect_db_path 2>/dev/null); then
+    CALIB_FILE="$(dirname "$CALIB_DB")/delegation-calibration.json"
+fi
 
-if [[ -f "$CALIB_FILE" ]]; then
+if [[ -n "$CALIB_FILE" && -f "$CALIB_FILE" ]]; then
     CALIB_TS=$(stat -c '%Y' "$CALIB_FILE" 2>/dev/null || stat -f '%m' "$CALIB_FILE" 2>/dev/null)
     CALIB_DATE=$(date -d "@$CALIB_TS" '+%Y-%m-%d %H:%M' 2>/dev/null || date -r "$CALIB_TS" '+%Y-%m-%d %H:%M' 2>/dev/null)
     echo "Calibration file: $CALIB_FILE"
@@ -139,13 +153,14 @@ echo ""
 
 # ─── Routing Mode ─────────────────────────────────────────────────────────────
 
-# Try plugin cache first, then common monorepo locations
+# Try plugin cache first, then common monorepo locations under the resolved root
 ROUTING_YAML=""
-for _candidate in \
-    "$(find ~/.claude/plugins/cache -path '*/clavain/*/config/routing.yaml' 2>/dev/null | head -1)" \
-    "${ROOT}/os/clavain/config/routing.yaml" \
-    "${ROOT}/config/routing.yaml"; do
-    [[ -f "$_candidate" ]] && ROUTING_YAML="$_candidate" && break
+_routing_candidates=("$(find ~/.claude/plugins/cache -path '*/clavain/*/config/routing.yaml' 2>/dev/null | head -1)")
+if [[ -n "$ROOT" ]]; then
+    _routing_candidates+=("${ROOT}/os/clavain/config/routing.yaml" "${ROOT}/config/routing.yaml")
+fi
+for _candidate in "${_routing_candidates[@]}"; do
+    [[ -n "$_candidate" && -f "$_candidate" ]] && ROUTING_YAML="$_candidate" && break
 done
 if [[ -n "$ROUTING_YAML" && -f "$ROUTING_YAML" ]]; then
     DELEG_MODE=$(grep -E '^\s*delegation\s*:' "$ROUTING_YAML" | head -1)
@@ -165,8 +180,21 @@ fi
 ## Plan→Execution (capability routing)
 
 ```bash
-PE="${ROOT}/.clavain/interspect/plan-execution-calibration.json"
-if [[ -f "$PE" ]]; then
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+
+PE=""
+if ROOT=$(_interspect_project_root 2>/dev/null); then
+    PE="${ROOT}/.clavain/interspect/plan-execution-calibration.json"
+fi
+if [[ -n "$PE" && -f "$PE" ]]; then
   jq -r '"Overall: " + (.overall_pass_rate|tostring) + " (n=" + (.total|tostring) + ", min_n=" + (.min_n|tostring) + ")"' "$PE"
   jq -r '.cells | to_entries[] | .key + "  n=" + (.value.n|tostring) + "  pass=" + (.value.weighted_pass_rate|tostring) + "  escalated=" + (.value.escalated|tostring)' "$PE"
 else

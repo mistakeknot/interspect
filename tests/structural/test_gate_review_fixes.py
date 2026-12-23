@@ -303,7 +303,13 @@ def test_m2_event_producers_preserve_classification(db, producer, flag):
     if producer == 'execution':
         result = shell(db, '_interspect_process_execution_defect "$1"', json.dumps(event))
     else:
-        result = shell(db, 'payload="$1"; ic() { printf "%s\\n" "$payload"; }; '
+        # The project's own kernel, with a readable cursor, must exist before it is read.
+        kernel = db.parent / '.clavain' / 'intercore.db'
+        kernel.parent.mkdir(exist_ok=True)
+        kernel.touch()
+        result = shell(db, 'payload="$1"; ic() { case "$*" in '
+                       '*"cursor list"*) printf \'interspect-consumer\\t{"phase":0}\\n\' ;; '
+                       '*) printf "%s\\n" "$payload" ;; esac; }; '
                        '_interspect_consume_review_events() { :; }; '
                        '_interspect_consume_interlab_mutations() { :; }; '
                        '_interspect_consume_kernel_events session-a', json.dumps(event))

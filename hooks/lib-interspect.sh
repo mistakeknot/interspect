@@ -45,7 +45,7 @@ _INTERSPECT_LOW_CONFIDENCE_SENTINEL=4102444800
 # ─── Path helpers ────────────────────────────────────────────────────────────
 
 # Returns the path to the Interspect SQLite database.
-# Priority: explicit $INTERSPECT_PRIVATE_DB > $CLAUDE_PROJECT_DIR > git root > CWD > fail
+# Priority: explicit $INTERSPECT_PRIVATE_DB > $CLAUDE_PROJECT_DIR > git root > fail (never the CWD)
 # The hook CWD may be the plugin install dir, where git root resolves to the
 # plugin repo — not the project. $CLAUDE_PROJECT_DIR is the reliable source.
 _interspect_db_path() {
@@ -95,24 +95,9 @@ PRIVATE_DB
         return $?
     fi
 
-    # 1. Prefer explicit project dir (set by Claude Code for the active project)
-    if [[ -n "${CLAUDE_PROJECT_DIR:-}" ]]; then
-        root="$CLAUDE_PROJECT_DIR"
-    fi
-
-    # 2. Fall back to git root
-    if [[ -z "$root" ]]; then
-        root=$(git rev-parse --show-toplevel 2>/dev/null) || root=""
-    fi
-
-    # 3. Fall back to CWD only if .clavain/interspect/ already exists there
-    if [[ -z "$root" && -d "$(pwd)/.clavain/interspect" ]]; then
-        root=$(pwd)
-    fi
-
-    # No valid root found — caller handles failure
-    if [[ -z "$root" ]]; then
-        [[ "${INTERSPECT_DEBUG:-}" == "1" ]] && echo "[interspect-debug] _interspect_db_path: no valid root found (CLAUDE_PROJECT_DIR=${CLAUDE_PROJECT_DIR:-unset}, git=failed, cwd=$(pwd))" >&2
+    # No usable root: the caller fails open without writing to the CWD.
+    if ! root=$(_interspect_project_root); then
+        [[ "${INTERSPECT_DEBUG:-}" == "1" ]] && echo "[interspect-debug] _interspect_db_path: rejected/missing root (CLAUDE_PROJECT_DIR=${CLAUDE_PROJECT_DIR:-unset}, cwd=$(pwd))" >&2
         return 1
     fi
 
@@ -120,9 +105,170 @@ PRIVATE_DB
     echo "${root}/.clavain/interspect/interspect.db"
 }
 
-# Returns the project name (basename of repo root).
+# Returns 0 if the candidate path is empty, non-directory, or a refused root
+# (/, shared temporary directories, or symlinks to them). Pure bash so callers
+# without external utilities on PATH still work.
+_interspect_is_refused_root() {
+    local raw="${1:-}" resolved=""
+    # Empty or whitespace-only paths are never valid roots.
+    [[ -n "${raw//[[:space:]]/}" ]] || return 0
+    # `$(...)` drops trailing newlines, so such a path could name another project.
+    [[ "$raw" != *$'\n'* ]] || return 0
+    # Existing non-directories (regular files, sockets, FIFOs) cannot be roots.
+    [[ ! -e "$raw" || -d "$raw" ]] || return 0
+
+    local trimmed="$raw"
+    while [[ "$trimmed" == */ && "$trimmed" != "/" ]]; do
+        trimmed="${trimmed%/}"
+    done
+
+    if resolved=$(cd -- "$trimmed" 2>/dev/null && pwd -P); then
+        :
+    else
+        resolved="$trimmed"
+        while [[ "$resolved" == //* ]]; do
+            resolved="${resolved#/}"
+        done
+        while [[ "$resolved" == */ && "$resolved" != "/" ]]; do
+            resolved="${resolved%/}"
+        done
+    fi
+
+    case "$resolved" in
+        ""|"/"|"/tmp"|"/var/tmp"|"/private/tmp"|"/private/var/tmp"|"/dev/shm") return 0 ;;
+    esac
+    return 1
+}
+
+# Clears the variables that Git itself lists as local to one repository (GIT_DIR,
+# GIT_WORK_TREE, GIT_INDEX_FILE, ...). They override `git -C`, so a value inherited
+# from another repository would redirect the project. Fails if Git cannot supply
+# the list. Call it only in a subshell.
+_interspect_clear_git_env() {
+    local var vars
+    vars=$(git rev-parse --local-env-vars 2>/dev/null) || return 1
+    [[ $'\n'"$vars"$'\n' == *$'\nGIT_DIR\n'* ]] || return 1
+    while IFS= read -r var; do
+        if [[ "$var" == GIT_* ]]; then unset "$var" || return 1; fi
+    done <<< "$vars"
+}
+
+# Every Git call on a project goes through here.
+_interspect_git() (
+    _interspect_clear_git_env || exit 1
+    git "$@"
+)
+
+# Returns the root of the repository containing $1 (default: CWD). Removes only
+# the newline Git adds; spaces at the end of a name belong to it.
+_interspect_git_toplevel() {
+    local out
+    out=$(_interspect_git -C "${1:-.}" rev-parse --show-toplevel 2>/dev/null && printf x) || return 1
+    out="${out%x}"
+    out="${out%$'\n'}"
+    [[ -n "$out" && "$out" != *$'\n'* ]] || return 1
+    printf '%s\n' "$out"
+}
+
+# Returns the project root: CLAUDE_PROJECT_DIR, else the git root. Fails when there
+# is neither, or when it is a shared temp root or /, so that nothing falls back to
+# the CWD. Every reader and writer of project files uses this one rule.
+_interspect_project_root() {
+    local root="${CLAUDE_PROJECT_DIR:-}"
+    if [[ -z "$root" ]]; then
+        root=$(_interspect_git_toplevel) || return 1
+    fi
+    # A relative path would select a project by the CWD.
+    [[ "$root" == /* ]] || return 1
+    _interspect_is_refused_root "$root" && return 1
+    while [[ "$root" == */ && "$root" != "/" ]]; do
+        root="${root%/}"
+    done
+    printf '%s\n' "$root"
+}
+
+# Returns the git repository root containing the selected project root.
+# Refuses git repositories rooted at / or shared temp dirs (e.g. /tmp/.git).
+_interspect_project_git_root() {
+    local root="${1:-}" git_root=""
+    if [[ -z "$root" ]]; then
+        root=$(_interspect_project_root) || return 1
+    fi
+    [[ -d "$root" ]] || return 1
+    git_root=$(_interspect_git_toplevel "$root") || return 1
+    _interspect_is_refused_root "$git_root" && return 1
+    printf '%s\n' "$git_root"
+}
+
+# Returns the short HEAD commit SHA for the selected project root, never CWD.
+_interspect_project_commit_short() {
+    local git_root=""
+    git_root=$(_interspect_project_git_root "${1:-}") || return 1
+    _interspect_git -C "$git_root" rev-parse --short HEAD 2>/dev/null
+}
+
+# Returns the project name (basename of the selected project root; never falls back to pwd).
 _interspect_project_name() {
-    basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+    local root=""
+    root=$(_interspect_project_root) || return 1
+    printf '%s\n' "${root##*/}"
+}
+
+# ─── Kernel (ic) access ─────────────────────────────────────────────────────
+
+# Succeeds when `ic` can be bound to the selected project. Otherwise says why on
+# stderr, unless ic is not installed.
+_interspect_kernel_ready() {
+    local root
+    command -v ic &>/dev/null || return 1
+    if ! root=$(_interspect_project_root); then
+        echo "interspect: kernel evidence skipped: no project root" >&2
+        return 1
+    fi
+    if [[ ! -f "$root/.clavain/intercore.db" ]]; then
+        echo "interspect: kernel evidence skipped: the selected project has no .clavain/intercore.db" >&2
+        return 1
+    fi
+}
+
+# Runs `ic` on the selected project's own kernel database, or not at all. Left to
+# itself, ic uses the first .clavain/intercore.db at or above the CWD, which can
+# belong to another project. It accepts only a --db below its CWD, hence the cd.
+# Every ic call goes through here. It is silent when it cannot run ic: callers that
+# should say so ask _interspect_kernel_ready first.
+_interspect_ic() {
+    local root
+    _interspect_kernel_ready 2>/dev/null || return 125
+    root=$(_interspect_project_root) || return 125
+    (
+        _interspect_clear_git_env || exit 125
+        CDPATH="" cd -- "$root" >/dev/null 2>&1 || exit 125
+        ic --db=.clavain/intercore.db "$@"
+    )
+}
+
+# Registers the durable kernel event cursor if the project's kernel lacks it.
+# Registering resets the position to 0, so an unreadable list must not trigger it.
+# Fails when no registered cursor with a readable position can be confirmed.
+_interspect_ensure_kernel_cursor() {
+    local cursors name position
+    cursors=$(_interspect_ic events cursor list 2>/dev/null) || return 1
+    while IFS=$'\t' read -r name position; do
+        [[ "$name" == "interspect-consumer" ]] || continue
+        jq -e '.phase | type == "number"' <<< "$position" >/dev/null 2>&1
+        return
+    done <<< "$cursors"
+    _interspect_ic events cursor register interspect-consumer --durable >/dev/null 2>&1
+}
+
+# Prints an `ic state` cursor, or 0 if it was never set. Fails when it cannot be
+# read, because starting again from 0 would ingest old rows twice.
+_interspect_kernel_cursor_get() {
+    local value rc=0
+    value=$(_interspect_ic state get "$1" "global" 2>/dev/null) || rc=$?
+    [[ "$rc" -eq 1 ]] && { value=0; rc=0; }
+    [[ "$rc" -eq 0 && "$value" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "$value"
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -219,12 +365,7 @@ SKILLMIGRATE
         # Ensure overlays directory exists (Type 1 modifications)
         mkdir -p "$(dirname "$_INTERSPECT_DB")/overlays" 2>/dev/null || true
         # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
-        # Only register if cursor doesn't exist yet (register resets position to 0)
-        if command -v ic &>/dev/null; then
-            if ! ic events cursor list 2>/dev/null | grep -q 'interspect-consumer'; then
-                ic events cursor register interspect-consumer --durable 2>/dev/null || true
-            fi
-        fi
+        _interspect_ensure_kernel_cursor || true
         return 0
     fi
 
@@ -396,12 +537,7 @@ SQL
     sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN cohort_key TEXT DEFAULT '';" 2>/dev/null || true
 
     # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
-    # Only register if cursor doesn't exist yet (register resets position to 0)
-    if command -v ic &>/dev/null; then
-        if ! ic events cursor list 2>/dev/null | grep -q 'interspect-consumer'; then
-            ic events cursor register interspect-consumer --durable 2>/dev/null || true
-        fi
-    fi
+    _interspect_ensure_kernel_cursor || true
 }
 
 # ─── Durable write helper ─────────────────────────────────────────────────────
@@ -458,7 +594,12 @@ _interspect_load_manifest() {
     _INTERSPECT_MANIFEST_LOADED=1
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        _INTERSPECT_PROTECTED_PATHS=()
+        _INTERSPECT_ALLOW_LIST=()
+        _INTERSPECT_ALWAYS_PROPOSE=()
+        return 1
+    }
     local manifest="${root}/${_INTERSPECT_MANIFEST}"
 
     _INTERSPECT_PROTECTED_PATHS=()
@@ -587,8 +728,8 @@ _interspect_load_confidence() {
     _INTERSPECT_CONFIDENCE_LOADED=1
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-    local conf="${root}/${_INTERSPECT_CONFIDENCE_JSON}"
+    root=$(_interspect_project_root) || root=""
+    local conf="${root:+${root}/${_INTERSPECT_CONFIDENCE_JSON}}"
 
     # Defaults from design §3.3
     _INTERSPECT_MIN_SESSIONS=3
@@ -992,7 +1133,10 @@ _interspect_validate_overrides_path() {
 # Args: none (uses FLUX_ROUTING_OVERRIDES_PATH or default)
 _interspect_read_routing_overrides() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo '{"version":1,"overrides":[]}'
+        return 0
+    }
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     # Path traversal protection
@@ -1046,7 +1190,10 @@ _interspect_read_routing_overrides() {
 # Prevents torn reads during concurrent apply operations.
 _interspect_read_routing_overrides_locked() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo '{"version":1,"overrides":[]}'
+        return 0
+    }
     local lockdir="${root}/.clavain/interspect"
     local lockfile="${lockdir}/.git-lock"
 
@@ -1081,7 +1228,7 @@ _interspect_read_routing_overrides_locked() {
 _interspect_write_routing_overrides() {
     local content="$1"
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1151,7 +1298,7 @@ _interspect_apply_routing_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     # Validate path (no traversal)
@@ -1290,19 +1437,18 @@ _interspect_apply_override_locked() {
     fi
     mv "$tmpfile" "$fullpath"
 
-    # 8. Git add + commit (using -F for commit message — no injection)
-    cd "$root"
-    git add "$filepath"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # 8. Git add + commit (using _interspect_git -C and -F for commit message — no cwd side effect or injection)
+    _interspect_git -C "$root" add "$filepath"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: unstage THEN restore working tree
-        git reset HEAD -- "$filepath" 2>/dev/null || true
-        git restore "$filepath" 2>/dev/null || git checkout -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$filepath" 2>/dev/null || _interspect_git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Override not applied." >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git rev-parse HEAD)
+    commit_sha=$(_interspect_git -C "$root" rev-parse HEAD)
 
     # 9. DB inserts INSIDE flock (atomicity with git commit)
     escaped_reason=$(_interspect_sql_escape "$reason")
@@ -1366,7 +1512,7 @@ _interspect_apply_propose() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1470,11 +1616,11 @@ _interspect_apply_propose_locked() {
     fi
     mv "$tmpfile" "$fullpath"
 
-    # 6. Git add + commit (use git -C to avoid cd side-effect under set -e)
-    git -C "$root" add "$filepath"
-    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
-        git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
-        git -C "$root" restore "$filepath" 2>/dev/null || git -C "$root" checkout -- "$filepath" 2>/dev/null || true
+    # 6. Git add + commit (use _interspect_git -C to avoid cd side-effect under set -e)
+    _interspect_git -C "$root" add "$filepath"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
+        _interspect_git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$filepath" 2>/dev/null || _interspect_git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Proposal not applied." >&2
         return 1
     fi
@@ -1482,7 +1628,7 @@ _interspect_apply_propose_locked() {
     # No canary or modification records for proposals
 
     # 7. Output commit SHA
-    git -C "$root" rev-parse HEAD
+    _interspect_git -C "$root" rev-parse HEAD
 }
 
 # ─── Approve (Promote propose → exclude) ────────────────────────────────────
@@ -1503,7 +1649,7 @@ _interspect_approve_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1669,17 +1815,17 @@ _interspect_approve_override_locked() {
     fi
     mv "$tmpfile" "$fullpath"
 
-    # 7. Git add + commit (using git -C to avoid cd side-effect under set -e)
-    git -C "$root" add "$filepath"
-    if ! git -C "$root" commit --no-verify -F "$commit_msg_file"; then
-        git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
-        git -C "$root" restore "$filepath" 2>/dev/null || git -C "$root" checkout -- "$filepath" 2>/dev/null || true
+    # 7. Git add + commit (using _interspect_git -C to avoid cd side-effect under set -e)
+    _interspect_git -C "$root" add "$filepath"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
+        _interspect_git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$filepath" 2>/dev/null || _interspect_git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Approval not applied." >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git -C "$root" rev-parse HEAD)
+    commit_sha=$(_interspect_git -C "$root" rev-parse HEAD)
 
     # 8. DB inserts INSIDE flock (atomicity with git commit)
     local ts
@@ -1735,7 +1881,7 @@ _interspect_revert_routing_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
 
     if ! _interspect_validate_overrides_path "$filepath"; then
@@ -1803,13 +1949,12 @@ _interspect_revert_override_locked() {
     updated=$(echo "$current" | jq --arg agent "$agent" 'del(.overrides[] | select(.agent == $agent))')
     echo "$updated" | jq '.' > "$fullpath"
 
-    # Git add + commit
-    cd "$root"
-    git add "$filepath"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # Git add + commit (use _interspect_git -C to avoid cwd side-effect)
+    _interspect_git -C "$root" add "$filepath"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: unstage + restore
-        git reset HEAD -- "$filepath" 2>/dev/null || true
-        git restore "$filepath" 2>/dev/null || git checkout -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" reset HEAD -- "$filepath" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$filepath" 2>/dev/null || _interspect_git -C "$root" checkout -- "$filepath" 2>/dev/null || true
         echo "ERROR: Git commit failed. Revert not applied." >&2
         return 1
     fi
@@ -1875,7 +2020,10 @@ _interspect_set_autonomy() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || {
+        echo "ERROR: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+        return 1
+    }
     local conf="${root}/${_INTERSPECT_CONFIDENCE_JSON}"
 
     if [[ ! -f "$conf" ]]; then
@@ -1998,7 +2146,7 @@ _interspect_same_session_proposed() {
     [[ -z "$current_session" ]] && return 1  # No session ID → can't check, allow
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     local fullpath="${root}/${filepath}"
     [[ -f "$fullpath" ]] || return 1
@@ -2630,14 +2778,17 @@ _interspect_check_canaries() {
 # Args: $1=session_id
 _interspect_consume_kernel_events() {
     local session_id="$1"
-    command -v ic &>/dev/null || return 0
 
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 0
 
+    # ic reads from event 0 when it cannot read the cursor, which would ingest old
+    # rows twice, so confirm the cursor first.
+    _interspect_ensure_kernel_cursor || return 0
+
     # One-shot query: events since last consumer cursor position
     local events_json
-    events_json=$(ic events tail --all --consumer=interspect-consumer --limit=100 2>/dev/null) || return 0
+    events_json=$(_interspect_ic events tail --all --consumer=interspect-consumer --limit=100 2>/dev/null) || return 0
     [[ -z "$events_json" ]] && return 0
 
     while IFS= read -r line; do
@@ -2680,16 +2831,14 @@ _interspect_process_execution_defect() {
 # Uses ic state for cursor persistence (separate from the event cursor system,
 # since review events are not in the UNION ALL stream).
 _interspect_consume_review_events() {
-    command -v ic &>/dev/null || return 0
 
     local cursor_key="interspect-disagreement-review-cursor"
     local since_review
-    since_review=$(ic state get "$cursor_key" "global" 2>/dev/null) || since_review="0"
-    [[ -z "$since_review" ]] && since_review="0"
+    since_review=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
 
     # Query review events directly via dedicated ListReviewEvents query
     local events_output
-    events_output=$(ic events list-review --since="$since_review" --limit=100 2>/dev/null) || return 0
+    events_output=$(_interspect_ic events list-review --since="$since_review" --limit=100 2>/dev/null) || return 0
 
     [[ -z "$events_output" ]] && return 0
 
@@ -2718,7 +2867,7 @@ _interspect_consume_review_events() {
 
     # Persist cursor
     if [[ "$max_id" != "$since_review" ]]; then
-        echo "$max_id" | ic state set "$cursor_key" "global" 2>/dev/null || true
+        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
     fi
 }
 
@@ -2741,7 +2890,6 @@ _interspect_consume_review_events() {
 _interspect_consume_interlab_mutations() {
     local session_id="$1"
     command -v sqlite3 &>/dev/null || return 0
-    command -v ic &>/dev/null || return 0
 
     # interlab's mutation store (mirrors interlab DefaultDBPath()).
     local mutations_db="${INTERLAB_MUTATIONS_DB:-$HOME/.local/share/interlab/mutations.db}"
@@ -2749,8 +2897,7 @@ _interspect_consume_interlab_mutations() {
 
     local cursor_key="interspect-interlab-mutation-cursor"
     local since_id
-    since_id=$(ic state get "$cursor_key" "global" 2>/dev/null) || since_id="0"
-    case "$since_id" in '' | *[!0-9]*) since_id="0" ;; esac
+    since_id=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
 
     # New winning mutations since the cursor, oldest-first so the cursor advances
     # monotonically. -json keeps hypotheses with quotes/newlines intact.
@@ -2802,7 +2949,7 @@ _interspect_consume_interlab_mutations() {
 
     # Persist cursor only if it advanced.
     if [[ "$max_id" != "$since_id" ]]; then
-        echo "$max_id" | ic state set "$cursor_key" "global" 2>/dev/null || true
+        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
     fi
 }
 
@@ -2867,7 +3014,7 @@ _interspect_mkdir_lock_release() { rm -rf "${1}.d" 2>/dev/null || true; }
 # Usage: _interspect_flock_git _interspect_write_overlay_locked arg1 arg2 ...
 _interspect_flock_git() {
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local lockdir="${root}/.clavain/interspect"
     local lockfile="${lockdir}/.git-lock"
 
@@ -2991,10 +3138,7 @@ _interspect_review_id_from_findings() {
 # These bridges keep JSON strings intact; no jq -r or shell identity rewriting.
 _interspect_migrate_gate() {
     local request root
-    root="${CLAUDE_PROJECT_DIR:-}"
-    if [[ -z "$root" ]]; then
-        root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-    fi
+    root=$(_interspect_project_root) || return 1
     # Reconcile the same policy file the readers and approvals use.
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     _interspect_validate_overrides_path "$filepath" || return 1
@@ -3012,8 +3156,11 @@ _interspect_gate_insert() {
     if [[ "$hours" -gt 0 ]] 2>/dev/null; then
         quarantine=$(( $(date +%s) + hours * 3600 ))
     fi
+    local project="" commit_sha=""
+    project=$(_interspect_project_name 2>/dev/null) || project=""
+    commit_sha=$(_interspect_project_commit_short 2>/dev/null) || commit_sha=""
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" insert "$db" "$diagnostic" \
-        "$(_interspect_project_name)" "$(git rev-parse --short HEAD 2>/dev/null || true)" "$quarantine"
+        "$project" "$commit_sha" "$quarantine"
 }
 
 # Insert an evidence row with sanitization.
@@ -3030,8 +3177,7 @@ _interspect_gate_insert() {
 # Args: $1=session_id  $2=event  $3=content_payload
 _interspect_emit_receipt() {
     [[ "${INTERSPECT_SIGNED_RECEIPTS:-0}" == "1" ]] || return 0
-    command -v ic >/dev/null 2>&1 || return 0
-    ic receipt emit \
+    _interspect_ic receipt emit \
         --agent="sylveste://agent/interspect" \
         --model="${INTERSPECT_RECEIPT_MODEL:-none}" \
         --content="interspect:${2}:${3}" \
@@ -3096,15 +3242,15 @@ _interspect_insert_evidence() {
     # Extra secret pass on context_json — most likely to carry leaked credentials
     context_json=$(_interspect_redact_secrets "$context_json")
 
-    # Get sequence number and project
+    # Get sequence number and project (from selected root, never CWD)
     local seq
     seq=$(_interspect_next_seq "$session_id")
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project=""
     local ts
     ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-    local source_version
-    source_version=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+    local source_version=""
+    source_version=$(_interspect_project_commit_short 2>/dev/null) || source_version=""
 
     # Quarantine: evidence is excluded from routing queries until this epoch.
     # INTERSPECT_QUARANTINE_HOURS=0 disables quarantine (all evidence immediate).
@@ -3183,17 +3329,19 @@ _interspect_classify_session_source() {
 
     # Check if working on interspect itself (via bead title)
     if [[ -n "$bead_id" ]] && command -v bd &>/dev/null; then
-        local title
-        title=$(bd show "$bead_id" 2>/dev/null | head -1) || title=""
+        local title root
+        title=$(root=$(_interspect_project_root) && CDPATH="" cd -- "$root" >/dev/null && bd show "$bead_id" 2>/dev/null | head -1) || title=""
         if [[ "$title" == *"[interspect]"* ]] || [[ "$title" == *"[Interspect]"* ]]; then
             echo "self-building"
             return 0
         fi
     fi
 
-    # Check git diff for interspect file changes (unstaged + staged + last commit)
-    local changed_files
-    changed_files=$({ git diff --name-only HEAD 2>/dev/null; git diff --cached --name-only 2>/dev/null; git diff --name-only HEAD~1 HEAD 2>/dev/null; } | sort -u) || changed_files=""
+    # Check git diff for interspect file changes in the selected project root (never CWD)
+    local git_root="" changed_files=""
+    if git_root=$(_interspect_project_git_root 2>/dev/null); then
+        changed_files=$({ _interspect_git -C "$git_root" diff --name-only HEAD 2>/dev/null || true; _interspect_git -C "$git_root" diff --cached --name-only 2>/dev/null || true; _interspect_git -C "$git_root" diff --name-only HEAD~1 HEAD 2>/dev/null || true; } | sort -u) || changed_files=""
+    fi
     if echo "$changed_files" | grep -q 'interverse/interspect/' 2>/dev/null; then
         echo "self-building"
         return 0
@@ -3538,9 +3686,14 @@ _interspect_verdict_file_digest() {
 # Sweep unrecorded verdict files from quality-gates runs.
 # Called by SessionStart hook to catch verdicts the previous session didn't record.
 # Idempotent: tracks recorded verdicts via marker files in the verdicts directory.
-# Args: $1=verdicts_dir (default: .clavain/verdicts), $2=session_id
+# Args: $1=verdicts_dir (default: <project-root>/.clavain/verdicts), $2=session_id
 _interspect_sweep_verdicts() {
-    local verdicts_dir="${1:-.clavain/verdicts}"
+    local verdicts_dir="${1:-}"
+    if [[ -z "$verdicts_dir" ]]; then
+        local root=""
+        root=$(_interspect_project_root) || return 0
+        verdicts_dir="${root}/.clavain/verdicts"
+    fi
     local session_id="${2:-$(cat /tmp/interstat-session-id 2>/dev/null || echo "sweep")}"
 
     [[ -d "$verdicts_dir" ]] || return 0
@@ -3882,8 +4035,7 @@ _interspect_auto_calibrate() {
     if [[ "$_decomp_count" -ge 30 ]] 2>/dev/null; then
         local _db _project_root _clavain_script _clavain_config
         _db=$(_interspect_db_path 2>/dev/null) || return 0
-        # DB path is <root>/.clavain/interspect/interspect.db — project root is 3 dirs up
-        _project_root=$(dirname "$(dirname "$(dirname "$_db")")")
+        _project_root=$(_interspect_project_root 2>/dev/null) || return 0
         _clavain_script="${_project_root}/os/Clavain/scripts/calibrate-decomposition.py"
         _clavain_config="${_project_root}/os/Clavain/config/decomposition-calibration.yaml"
         if [[ -f "$_clavain_script" && -f "$_clavain_config" ]]; then
@@ -4076,8 +4228,7 @@ print(json.dumps(out, separators=(',', ':')))
 _interspect_write_plan_execution_calibration() {
     local stats out root
     stats=$(_interspect_compute_plan_execution_stats) || return 0
-    root="${CLAUDE_PROJECT_DIR:-$(git rev-parse --show-toplevel 2>/dev/null)}" || root=""
-    [[ -z "$root" ]] && return 0
+    root=$(_interspect_project_root) || return 0
     out="${root}/.clavain/interspect/plan-execution-calibration.json"
     printf '%s' "$stats" | jq --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{schema_version: 1, generated_at: $ts} + .' > "${out}.tmp" 2>/dev/null && mv "${out}.tmp" "$out"
@@ -4171,7 +4322,7 @@ _interspect_read_overlays() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 0
     local overlay_dir="${root}/.clavain/interspect/overlays/${agent}"
 
     [[ -d "$overlay_dir" ]] || return 0
@@ -4264,7 +4415,7 @@ _interspect_write_overlay() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
 
     # Assemble path from validated components (F9)
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
@@ -4366,19 +4517,18 @@ _interspect_write_overlay_locked() {
 
     mv "$tmpfile" "$fullpath"
 
-    # Git add + commit
-    cd "$root"
-    git add "$rel_path"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    # Git add + commit (use _interspect_git -C to avoid cwd side-effect)
+    _interspect_git -C "$root" add "$rel_path"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: remove file + unstage (F11)
         rm -f "$fullpath"
-        git reset HEAD -- "$rel_path" 2>/dev/null || true
+        _interspect_git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
         echo "ERROR: Git commit failed. Overlay not applied." >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git rev-parse HEAD)
+    commit_sha=$(_interspect_git -C "$root" rev-parse HEAD)
 
     # DB inserts INSIDE flock (atomicity with git commit)
     local escaped_agent escaped_overlay_id
@@ -4443,7 +4593,7 @@ _interspect_disable_overlay() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -4505,12 +4655,11 @@ _interspect_disable_overlay_locked() {
 
     mv "$tmpfile" "$fullpath"
 
-    cd "$root"
-    git add "$rel_path"
-    if ! git commit --no-verify -F "$commit_msg_file"; then
+    _interspect_git -C "$root" add "$rel_path"
+    if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: restore file from git (F11)
-        git reset HEAD -- "$rel_path" 2>/dev/null || true
-        git restore "$rel_path" 2>/dev/null || git checkout -- "$rel_path" 2>/dev/null || true
+        _interspect_git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$rel_path" 2>/dev/null || _interspect_git -C "$root" checkout -- "$rel_path" 2>/dev/null || true
         echo "ERROR: Git commit failed. Overlay not disabled." >&2
         return 1
     fi
@@ -4729,8 +4878,8 @@ _interspect_cross_project_report() {
     local current_db
     current_db=$(_interspect_db_path 2>/dev/null) || current_db=""
     if [[ -n "$current_db" && -f "$current_db" ]]; then
-        local current_project
-        current_project=$(_interspect_project_name)
+        local current_project=""
+        current_project=$(_interspect_project_name 2>/dev/null) || current_project=""
         local current_agents
         current_agents=$(sqlite3 "$current_db" "
             SELECT json_group_array(json_object(
@@ -4832,16 +4981,17 @@ _interspect_generate_overlay() {
 
     # Detect project type
     local project_type=""
-    local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-    if [[ -f "${root}/go.mod" ]]; then project_type="Go"
-    elif [[ -f "${root}/package.json" ]]; then project_type="TypeScript/JavaScript"
-    elif [[ -f "${root}/pyproject.toml" || -f "${root}/setup.py" ]]; then project_type="Python"
-    elif [[ -f "${root}/Cargo.toml" ]]; then project_type="Rust"
+    local root=""
+    if root=$(_interspect_project_root); then
+        if [[ -f "${root}/go.mod" ]]; then project_type="Go"
+        elif [[ -f "${root}/package.json" ]]; then project_type="TypeScript/JavaScript"
+        elif [[ -f "${root}/pyproject.toml" || -f "${root}/setup.py" ]]; then project_type="Python"
+        elif [[ -f "${root}/Cargo.toml" ]]; then project_type="Rust"
+        fi
     fi
 
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project="unknown"
 
     # Generate overlay content
     local content=""
@@ -4929,8 +5079,8 @@ _interspect_generate_tool_remediation() {
           AND $(_interspect_eligible_sql);
     " 2>/dev/null) || total="0"
 
-    local project
-    project=$(_interspect_project_name)
+    local project=""
+    project=$(_interspect_project_name 2>/dev/null) || project="unknown"
 
     # Build remediation suggestions per pattern type.
     # Each branch produces a prescriptive rule the user can paste into CLAUDE.md.
@@ -5073,7 +5223,7 @@ _interspect_write_tool_remediation() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -5122,21 +5272,21 @@ _interspect_write_tool_remediation() {
         printf '%s\n' "$content"
     } > "$fullpath"
 
-    # Git commit (use git -C to avoid cwd side effects)
-    if ! git -C "$root" add "$rel_path" 2>/dev/null; then
+    # Git commit (use _interspect_git -C to avoid cwd side effects)
+    if ! _interspect_git -C "$root" add "$rel_path" 2>/dev/null; then
         rm -f "$fullpath"
         echo "ERROR: git add failed" >&2
         return 1
     fi
-    if ! git -C "$root" commit --no-verify -m "[interspect] Apply tool remediation ${overlay_id} for ${source}" >/dev/null 2>&1; then
-        git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
+    if ! _interspect_git -C "$root" commit --no-verify -m "[interspect] Apply tool remediation ${overlay_id} for ${source}" >/dev/null 2>&1; then
+        _interspect_git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
         rm -f "$fullpath"
         echo "ERROR: Git commit failed; remediation rolled back" >&2
         return 1
     fi
 
     local commit_sha
-    commit_sha=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
+    commit_sha=$(_interspect_git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
 
     # SQL-escape for inserts
     local e_filepath e_baseline e_source e_oid e_commit
@@ -5189,7 +5339,7 @@ _interspect_disable_tool_remediation() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
     local fullpath="${root}/${rel_path}"
 
@@ -5213,14 +5363,14 @@ _interspect_disable_tool_remediation() {
     ' "$fullpath" > "$tmpfile"
     mv "$tmpfile" "$fullpath"
 
-    if ! git -C "$root" add "$rel_path" 2>/dev/null; then
-        git -C "$root" restore "$rel_path" 2>/dev/null || true
+    if ! _interspect_git -C "$root" add "$rel_path" 2>/dev/null; then
+        _interspect_git -C "$root" restore "$rel_path" 2>/dev/null || true
         echo "ERROR: git add failed" >&2
         return 1
     fi
-    if ! git -C "$root" commit --no-verify -m "[interspect] Disable tool remediation ${overlay_id} for ${source}" >/dev/null 2>&1; then
-        git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
-        git -C "$root" restore "$rel_path" 2>/dev/null || true
+    if ! _interspect_git -C "$root" commit --no-verify -m "[interspect] Disable tool remediation ${overlay_id} for ${source}" >/dev/null 2>&1; then
+        _interspect_git -C "$root" reset HEAD -- "$rel_path" 2>/dev/null || true
+        _interspect_git -C "$root" restore "$rel_path" 2>/dev/null || true
         echo "ERROR: Git commit failed; remediation not disabled" >&2
         return 1
     fi
@@ -5289,9 +5439,10 @@ _interspect_load_skill_autonomy_policy() {
     [[ -n "${_INTERSPECT_SKILL_POLICY_LOADED:-}" ]] && return 0
     _INTERSPECT_SKILL_POLICY_LOADED=1
 
-    local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-    local policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
+    local root="" policy=""
+    if root=$(_interspect_project_root); then
+        policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
+    fi
 
     _INTERSPECT_SKILL_AUTO_APPLY="$_INTERSPECT_SKILL_AUTO_APPLY_DEFAULT"
     _INTERSPECT_SKILL_PROPOSE_ONLY="$_INTERSPECT_SKILL_PROPOSE_ONLY_DEFAULT"
@@ -5488,7 +5639,7 @@ _interspect_upsert_skill_override() {
     fi
 
     local root
-    root=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+    root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
     _interspect_validate_overrides_path "$filepath" || return 1
     local fullpath="${root}/${filepath}"
@@ -5527,8 +5678,8 @@ _interspect_upsert_skill_override() {
     if ! jq -e '.' "$tmpfile" >/dev/null 2>&1; then rm -f "$tmpfile"; return 1; fi
     mv "$tmpfile" "$fullpath"
 
-    git -C "$root" add "$filepath" 2>/dev/null || true
-    git -C "$root" commit --no-verify -m "[interspect] skill_tune ${state}: ${skill} (${action})" >/dev/null 2>&1 || true
+    _interspect_git -C "$root" add "$filepath" 2>/dev/null || true
+    _interspect_git -C "$root" commit --no-verify -m "[interspect] skill_tune ${state}: ${skill} (${action})" >/dev/null 2>&1 || true
     return 0
 }
 

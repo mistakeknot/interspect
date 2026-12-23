@@ -20,18 +20,27 @@ days ago and flags significant drift in agent rankings.
 ## Run
 
 ```bash
-# Locate the script
+# Locate the script and shared library
 SCRIPT="${CLAUDE_PLUGIN_ROOT}/scripts/calibrate-audit.py"
 if [[ ! -f "$SCRIPT" ]]; then
     echo "Error: $SCRIPT not found" >&2
     exit 1
 fi
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
 
-# Find repo root (where .clavain/ lives)
-REPO_ROOT="$(pwd)"
-while [[ "$REPO_ROOT" != "/" && ! -d "$REPO_ROOT/.clavain" && ! -d "$REPO_ROOT/.git" ]]; do
-    REPO_ROOT="$(dirname "$REPO_ROOT")"
-done
+# Resolve project root via the single Interspect rule (never CWD or ancestor .clavain)
+REPO_ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
 
 python3 "$SCRIPT" --repo-root="$REPO_ROOT" "$@"
 ```

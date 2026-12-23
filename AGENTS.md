@@ -124,6 +124,31 @@ them mid-task.
 | `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
 | `interspect-session-end.sh` | Stop | Close session record |
 
+## Project root
+
+One rule resolves the project root across hooks, commands, and standalone Python
+scripts (`_interspect_project_root` in `hooks/lib-interspect.sh`,
+`resolve_project_root` in `scripts/project_root.py`): `CLAUDE_PROJECT_DIR` if
+set, otherwise the git repository root. It never walks ancestor `.clavain`
+directories, never falls back to the current working directory, and refuses `/`,
+shared temp directories (`/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`,
+`/dev/shm`), symlinks to them, non-directories, a relative `CLAUDE_PROJECT_DIR`,
+and paths that contain a newline. Callers must handle failure without
+constructing paths such as `/.clavain/...`.
+
+- **Git:** call it through `_interspect_git -C "$root"`, never plain `git`.
+  Inherited variables such as `GIT_DIR` override `-C`, so the wrapper clears them.
+- **Kernel (`ic`):** call it through `_interspect_ic`, never plain `ic`, which
+  would pick a database at or above the current directory. A project without its
+  own `.clavain/intercore.db` gets no kernel reads or cursor changes. Hooks skip
+  it silently; `_interspect_kernel_ready` prints the reason, and
+  `/interspect:interspect-status` shows it.
+
+Explicit overrides keep their documented behavior: `INTERSPECT_PRIVATE_DB`
+redirects hook/library evidence storage, `INTERSPECT_DB` overrides the ledger
+path in `scripts/harness_write.py`, and `--db`/`--repo-root` override standalone
+Python scripts.
+
 ## Core Library
 
 `hooks/lib-interspect.sh` (114KB) is the monolithic core. All commands source it. Discovery path: first checks `~/.claude/plugins/cache/*/clavain/*/hooks/lib-interspect.sh`, then `~/projects/*/os/clavain/hooks/lib-interspect.sh`. Uses path search (not `$CLAUDE_PLUGIN_ROOT`) to enable sourcing from Clavain hooks.
