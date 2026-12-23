@@ -31,16 +31,19 @@ DB=$(_interspect_db_path)
 Also query the Intercore kernel's `interspect_events` table for corrections that may not yet be in the legacy store:
 
 ```bash
-KERNEL_COUNT=0
-if command -v ic &>/dev/null; then
-    KERNEL_EVENTS=$(ic interspect query --limit=200 2>/dev/null) || KERNEL_EVENTS=""
-    if [[ -n "$KERNEL_EVENTS" ]]; then
-        KERNEL_COUNT=$(echo "$KERNEL_EVENTS" | wc -l)
+KERNEL_COUNT=unavailable  # the reason goes to stderr
+if declare -F _interspect_ic >/dev/null 2>&1 && _interspect_kernel_ready; then
+    if KERNEL_EVENTS=$(_interspect_ic interspect query --limit=201 2>/dev/null); then
+        KERNEL_COUNT=$(grep -c . <<< "$KERNEL_EVENTS" || true)
+        (( KERNEL_COUNT <= 200 )) || KERNEL_COUNT="more than 200"
+    else
+        echo "interspect: the kernel's corrections cannot be read" >&2
     fi
 fi
+echo "Kernel corrections: $KERNEL_COUNT"
 ```
 
-The kernel consumer (E4.5) materializes kernel events into the legacy DB at session start, so `_interspect_get_classified_patterns` already reflects most kernel data. The dual-read here provides visibility into any events not yet consumed.
+The kernel consumer (E4.5) materializes kernel events into the legacy DB at session start, so `_interspect_get_classified_patterns` already reflects most kernel data. The dual-read here provides visibility into any events not yet consumed. Report `unavailable` as it is, never as 0.
 
 ## Pattern Detection & Classification
 

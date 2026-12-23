@@ -131,20 +131,16 @@ CLASSIFIED_FROM_SKILL = "skill_md"
 CLASSIFIED_FROM_COMMAND = "command_md"
 
 
-# ─── Repo-root / DB discovery (mirrors ingest-skill-audit.py) ────────────────
+# ─── Repo-root / DB discovery (shared project_root rule) ─────────────────────
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from project_root import ProjectRootError, default_db_path, resolve_project_root
 
 
-def find_repo_root(start: Path) -> Path:
-    p = start.resolve()
-    while p != p.parent:
-        if (p / ".clavain").exists() or (p / ".git").exists():
-            return p
-        p = p.parent
-    return start.resolve()
-
-
-def default_db_path(repo_root: Path) -> Path:
-    return repo_root / ".clavain" / "interspect" / "interspect.db"
+def find_repo_root(start: Path | None = None) -> Path:
+    return resolve_project_root(start)
 
 
 def default_skills_roots() -> list[Path]:
@@ -839,11 +835,30 @@ def main() -> int:
         "--no-refine", action="store_true", help="Skip the observed-refinement pass"
     )
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"Haiku model id (default {DEFAULT_MODEL})")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    repo_root: Path | None = None
+    if args.db:
+        db_path = Path(os.path.expanduser(args.db))
+        if args.repo_root is not None:
+            try:
+                repo_root = resolve_project_root(args.repo_root)
+            except ProjectRootError as exc:
+                print(f"infer-skill-goals: {exc}", file=sys.stderr)
+                return 1
+        else:
+            try:
+                repo_root = resolve_project_root()
+            except ProjectRootError:
+                repo_root = None
+    else:
+        try:
+            repo_root = resolve_project_root(args.repo_root)
+            db_path = default_db_path(repo_root)
+        except ProjectRootError as exc:
+            print(f"infer-skill-goals: {exc}", file=sys.stderr)
+            return 1
 
     if not db_path.exists():
         print(
@@ -858,9 +873,10 @@ def main() -> int:
     else:
         skills_roots = default_skills_roots()
         # Include the project .claude/skills if present.
-        proj = repo_root / ".claude" / "skills"
-        if proj.is_dir():
-            skills_roots.append(proj)
+        if repo_root is not None:
+            proj = repo_root / ".claude" / "skills"
+            if proj.is_dir():
+                skills_roots.append(proj)
 
     if args.commands_root:
         commands_roots = [Path(os.path.expanduser(r)) for r in args.commands_root]
@@ -871,9 +887,10 @@ def main() -> int:
     else:
         commands_roots = default_commands_roots()
         # Include the project .claude/commands if present.
-        proj_cmds = repo_root / ".claude" / "commands"
-        if proj_cmds.is_dir():
-            commands_roots.append(proj_cmds)
+        if repo_root is not None:
+            proj_cmds = repo_root / ".claude" / "commands"
+            if proj_cmds.is_dir():
+                commands_roots.append(proj_cmds)
 
     skills = resolve_skills(skills_roots, commands_roots, args.skill)
     if args.skill and not skills:

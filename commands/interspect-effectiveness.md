@@ -94,12 +94,28 @@ instead of agent override rates. Source: the `skills` block in
 `routing-calibration.json` plus snapshot history.
 
 ```bash
-CAL="$(git rev-parse --show-toplevel)/.clavain/interspect/routing-calibration.json"
-HIST_DIR="$(dirname "$CAL")/calibration-history"
-# Current per-skill scores
-CURRENT=$(jq -c '[.skills[]? | {skill, score, invocations_30d, classified_from}]' "$CAL" 2>/dev/null || echo '[]')
-# Oldest snapshot in-window for the delta (reuse the agent snapshot machinery)
-PRIOR=$(ls -1 "$HIST_DIR"/*.json 2>/dev/null | sort | head -1)
+if ! declare -F _interspect_db_path >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+
+CAL=""
+HIST_DIR=""
+CURRENT='[]'
+PRIOR=""
+if CALIB_DB=$(_interspect_db_path 2>/dev/null); then
+    CAL="$(dirname "$CALIB_DB")/routing-calibration.json"
+    HIST_DIR="$(dirname "$CAL")/calibration-history"
+    # Current per-skill scores
+    CURRENT=$(jq -c '[.skills[]? | {skill, score, invocations_30d, classified_from}]' "$CAL" 2>/dev/null || echo '[]')
+    # Oldest snapshot in-window for the delta (reuse the agent snapshot machinery)
+    PRIOR=$(ls -1 "$HIST_DIR"/*.json 2>/dev/null | sort | head -1)
+fi
 ```
 
 Display a leaderboard:

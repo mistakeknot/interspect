@@ -16,7 +16,7 @@ def test_confidence_readers_ignore_held_rows(db, operation):
     entries = [dict(agent='fd-a', action='propose')] if operation == 'approve' else []
     target.write_text(json.dumps({'version': 1, 'overrides': entries}))
     # Stop exactly at the unrelated git side-effect boundary, after real SQL and JSON generation.
-    prefix = '_interspect_load_confidence() { :; }; git() { exit 77; }; '
+    prefix = '_interspect_load_confidence() { :; }; _interspect_git() { exit 77; }; '
     if operation == 'apply':
         script = prefix + '_interspect_apply_override_locked "$1" routing-overrides.json "$2" fd-a reason "[]" test "$1/message" "$_INTERSPECT_DB"'
     else:

@@ -40,6 +40,17 @@ DB=$(_interspect_db_path)
 Query and present:
 
 ```bash
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
+
 # Session stats
 TOTAL_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;")
 DARK_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions WHERE end_ts IS NULL AND start_ts < datetime('now', '-24 hours');")
@@ -50,11 +61,14 @@ TOTAL_EVIDENCE=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;")
 OVERRIDE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'override';")
 DISPATCH_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'agent_dispatch';")
 
-# Signed-receipt count (moat play). Receipts live in the
-# intercore DB (not the interspect DB); guard for absence — the feature is
-# opt-in (INTERSPECT_SIGNED_RECEIPTS=1) so the action_receipts table may not
-# exist. Verify integrity with `ic receipt verify --since=30d`.
-SIGNED_RECEIPTS=$(sqlite3 "${INTERCORE_DB:-.clavain/intercore.db}" "SELECT COUNT(*) FROM action_receipts WHERE agent_id LIKE 'sylveste://agent/interspect%';" 2>/dev/null || echo "0")
+# Signed-receipt count (moat play). Receipts live in the intercore DB (not the
+# interspect DB). This prints a number, or "unavailable" and the reason: show it as
+# printed, never as 0. The feature is opt-in (INTERSPECT_SIGNED_RECEIPTS=1). Verify
+# integrity with `ic receipt verify --since=30d`.
+SIGNED_RECEIPTS=$(_interspect_receipt_count)
+
+# The session hook is silent, so say here when it reads no kernel evidence and why.
+_interspect_kernel_report
 
 # Top agents by evidence count
 TOP_AGENTS=$(sqlite3 -separator ' | ' "$DB" "SELECT source, COUNT(*) as cnt, COUNT(DISTINCT session_id) as sessions FROM evidence GROUP BY source ORDER BY cnt DESC LIMIT 10;")
@@ -67,7 +81,7 @@ REVIEW_CANARIES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary WHERE status = 'nee
 
 # Get canary summary using shared function
 CANARY_SUMMARY=$(_interspect_get_canary_summary 2>/dev/null || echo "[]")
-CANARY_COUNT=$(echo "$CANARY_SUMMARY" | jq 'length' 2>/dev/null || echo "0")
+CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "unavailable")
 
 # Evaluate completed canaries on-demand
 _interspect_check_canaries >/dev/null 2>&1 || true
@@ -183,19 +197,33 @@ Present routing overrides with actionable context:
 Check for overlay files using shared parsers (F4, F10):
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays"
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
+
+OVERLAY_DIR=""
+if _interspect_project_root >/dev/null 2>&1; then
+    OVERLAY_DIR=$(_interspect_project_path ".clavain/interspect/overlays") || OVERLAY_DIR=""
+fi
 TOTAL_ACTIVE=0
 AGENT_COUNT=0
 
-if [[ -d "$OVERLAY_DIR" ]]; then
+if [[ -n "$OVERLAY_DIR" && -d "$OVERLAY_DIR" ]]; then
     for agent_dir in "$OVERLAY_DIR"/*/; do
         [[ -d "$agent_dir" ]] || continue
         agent=$(basename "$agent_dir")
         active_count=0
         total_count=0
         token_est=0
-        for overlay in "$agent_dir"*.md; do
+        overlays=$(_interspect_project_files ".clavain/interspect/overlays/${agent}" .md) || continue
+        while IFS= read -r overlay; do
             [[ -f "$overlay" ]] || continue
             total_count=$((total_count + 1))
             if _interspect_overlay_is_active "$overlay"; then
@@ -204,13 +232,16 @@ if [[ -d "$OVERLAY_DIR" ]]; then
                 tokens=$(_interspect_count_overlay_tokens "$body")
                 token_est=$((token_est + tokens))
             fi
-        done
+        done <<< "$overlays"
         if [[ $total_count -gt 0 ]]; then
             AGENT_COUNT=$((AGENT_COUNT + 1))
             TOTAL_ACTIVE=$((TOTAL_ACTIVE + active_count))
             # Query canary status for this agent's overlays
             escaped_agent=$(_interspect_sql_escape "$agent")
-            canary_status=$(sqlite3 "$DB" "SELECT status FROM canary WHERE group_id LIKE '${escaped_agent}/%' AND status IN ('active','needs_review') ORDER BY status = 'needs_review' DESC LIMIT 1;" 2>/dev/null || echo "none")
+            canary_status="none"
+            if [[ -n "$DB" && -f "$DB" ]]; then
+                canary_status=$(sqlite3 "$DB" "SELECT status FROM canary WHERE group_id LIKE '${escaped_agent}/%' AND status IN ('active','needs_review') ORDER BY status = 'needs_review' DESC LIMIT 1;" 2>/dev/null || echo "none")
+            fi
             # Store row: agent, active_count, total_count, token_est, canary_status
         fi
     done
@@ -247,21 +278,41 @@ When `--source-kind=skill` is passed (or always, as a compact extra section),
 show the skill-calibration state alongside agents:
 
 ```bash
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
+
 # Skill tune entries (active / proposed / reverted)
 SKILL_ENTRIES=$(_interspect_read_routing_overrides | jq -r '.overrides[] | select(.kind=="skill_tune") | [.skill, .action, .state, (.modification_id // "—")] | @tsv')
 
 # Per-skill canary progress (active overlays only)
-SKILL_CANARIES=$(sqlite3 -separator ' | ' "$DB" "
-  SELECT s.skill_name, COUNT(DISTINCT s.invocation_id) AS samples,
-         ROUND(AVG(s.per_signal_delta), 3) AS mean_delta
-  FROM skill_canary_samples s
-  JOIN modifications m ON m.id = s.modification_id AND m.status = 'applied'
-  WHERE $(_interspect_skill_canary_eligible_sql s)
-  GROUP BY s.skill_name;")
+SKILL_CANARIES=""
+if [[ -n "$DB" && -f "$DB" ]]; then
+    SKILL_CANARIES=$(sqlite3 -separator ' | ' "$DB" "
+      SELECT s.skill_name, COUNT(DISTINCT s.invocation_id) AS samples,
+             ROUND(AVG(s.per_signal_delta), 3) AS mean_delta
+      FROM skill_canary_samples s
+      JOIN modifications m ON m.id = s.modification_id AND m.status = 'applied'
+      WHERE $(_interspect_skill_canary_eligible_sql s)
+      GROUP BY s.skill_name;")
+fi
 
 # Scored skills (if a calibration has been written)
-SKILL_SCORES=$( jq -r '.skills[]? | [.skill, .score, .invocations_30d, .classified_from] | @tsv' \
-  "$(git rev-parse --show-toplevel)/.clavain/interspect/routing-calibration.json" 2>/dev/null )
+CALIB_FILE=""
+SKILL_SCORES=""
+if CALIB_DB=$(_interspect_db_path 2>/dev/null); then
+    CALIB_FILE="$(dirname "$CALIB_DB")/routing-calibration.json"
+    if [[ -f "$CALIB_FILE" ]]; then
+        SKILL_SCORES=$(jq -r '.skills[]? | [.skill, .score, .invocations_30d, .classified_from] | @tsv' "$CALIB_FILE" 2>/dev/null || true)
+    fi
+fi
 ```
 
 Present:

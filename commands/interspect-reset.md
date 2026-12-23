@@ -33,13 +33,13 @@ Default scope is `all` if no argument provided. Valid scopes: `all`, `evidence`,
 
 ## Pre-Reset Summary
 
-Before doing anything, show what will be affected:
+Before doing anything, show what will be affected. Report a count of `unavailable` as it is, never as 0:
 
 ```bash
-EVIDENCE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;" 2>/dev/null || echo "0")
-CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "0")
-MOD_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM modifications WHERE status = 'applied';" 2>/dev/null || echo "0")
-SESSION_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;" 2>/dev/null || echo "0")
+EVIDENCE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;" 2>/dev/null || echo "unavailable")
+CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "unavailable")
+MOD_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM modifications WHERE status = 'applied';" 2>/dev/null || echo "unavailable")
+SESSION_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;" 2>/dev/null || echo "unavailable")
 ```
 
 Present:
@@ -83,16 +83,29 @@ _interspect_reset "$SCOPE"
 If scope is `all`, also offer to revert routing overrides:
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-FILEPATH="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
-FULLPATH="${ROOT}/${FILEPATH}"
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
 
-if [[ -f "$FULLPATH" ]]; then
-    OVERRIDE_COUNT=$(jq '.overrides | length' "$FULLPATH" 2>/dev/null || echo "0")
-    if [[ "$OVERRIDE_COUNT" -gt 0 ]]; then
-        # AskUserQuestion: "Also revert {override_count} routing override(s)?"
-        # Options: "Yes, revert all overrides", "No, keep overrides"
-        # If yes: write empty overrides array
+if ROOT=$(_interspect_project_root 2>/dev/null); then
+    FILEPATH="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+    _interspect_validate_overrides_path "$FILEPATH" || exit 1
+    FULLPATH="${ROOT}/${FILEPATH}"
+
+    if [[ -f "$FULLPATH" ]]; then
+        OVERRIDE_COUNT=$(jq '.overrides | length' "$FULLPATH" 2>/dev/null || echo "0")
+        if [[ "$OVERRIDE_COUNT" -gt 0 ]]; then
+            # AskUserQuestion: "Also revert {override_count} routing override(s)?"
+            # Options: "Yes, revert all overrides", "No, keep overrides"
+            # If yes: write empty overrides array
+            :
+        fi
     fi
 fi
 ```

@@ -113,6 +113,15 @@ python3 "$SIGNALS/collect_bead_close.py" --db "$DB" 2>/dev/null
 BC_NB=$(sqlite3 "$DB" "SELECT COUNT(*) FROM skill_signals WHERE invocation_id='inv-bc-nobeads' AND signal_kind='bead_close';")
 assert_eq "no .beads file → SKIP (no row)" "$BC_NB" "0"
 
+# The selected project's beads never answer for a row that names another project,
+# and a relative name does not select a folder by the current directory.
+mkdir -p "$TEST_DIR/other"
+seed_evidence "inv-bc-other" "sess-bc5" "clavain:work" "2026-06-01T10:00:00Z" "$TEST_DIR/other"
+seed_evidence "inv-bc-rel" "sess-bc6" "clavain:work" "2026-06-01T10:00:00Z" "$(basename "$PROJECT_DIR")"
+(cd "$PROJECT_DIR/.." && python3 "$SIGNALS/collect_bead_close.py" --db "$DB" --repo-root "$PROJECT_DIR" 2>/dev/null)
+BC_FOREIGN=$(sqlite3 "$DB" "SELECT COUNT(*) FROM skill_signals WHERE invocation_id IN ('inv-bc-other','inv-bc-rel') AND signal_kind='bead_close';")
+assert_eq "beads from the selected project are not used for another project's row" "$BC_FOREIGN" "0"
+
 # ─── no_redirect fixtures ─────────────────────────────────────────────────────
 echo ""
 echo "=== collect_no_redirect ==="

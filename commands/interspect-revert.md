@@ -40,28 +40,42 @@ Four target shapes:
 Determine what exists for this agent — routing override, overlays, or both:
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+
+ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
 FILEPATH="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+_interspect_validate_overrides_path "$FILEPATH" || exit 1
 FULLPATH="${ROOT}/${FILEPATH}"
 
 HAS_OVERRIDE=false
 HAS_OVERLAYS=false
 
 # Check routing override
-if jq -e --arg agent "$AGENT" '.overrides[] | select(.agent == $agent)' "$FULLPATH" >/dev/null 2>&1; then
+if [[ -f "$FULLPATH" ]] && jq -e --arg agent "$AGENT" '.overrides[] | select(.agent == $agent)' "$FULLPATH" >/dev/null 2>&1; then
     HAS_OVERRIDE=true
 fi
 
 # Check active overlays (using shared parser — F4)
-OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays/${AGENT}"
-if [[ -d "$OVERLAY_DIR" ]]; then
-    for overlay_file in "$OVERLAY_DIR"/*.md; do
+OVERLAY_FILES=$(_interspect_project_files ".clavain/interspect/overlays/${AGENT}" .md) || exit 1
+if [[ -n "$OVERLAY_FILES" ]]; then
+    while IFS= read -r overlay_file; do
         [[ -f "$overlay_file" ]] || continue
         if _interspect_overlay_is_active "$overlay_file"; then
             HAS_OVERLAYS=true
             break
         fi
-    done
+    done <<< "$OVERLAY_FILES"
 fi
 ```
 
@@ -87,7 +101,24 @@ Options:
 ### Idempotency Check
 
 ```bash
-if ! jq -e --arg agent "$AGENT" '.overrides[] | select(.agent == $agent)' "$FULLPATH" >/dev/null 2>&1; then
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
+FILEPATH="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+_interspect_validate_overrides_path "$FILEPATH" || exit 1
+FULLPATH="${ROOT}/${FILEPATH}"
+
+if [[ ! -f "$FULLPATH" ]] || ! jq -e --arg agent "$AGENT" '.overrides[] | select(.agent == $agent)' "$FULLPATH" >/dev/null 2>&1; then
     echo "Override for ${AGENT} not found. Already removed or never existed."
     # Continue to overlay revert if user chose "Both"
 fi
@@ -135,17 +166,32 @@ Run `/interspect:interspect-unblock {agent}` to allow future proposals."}
 ### List Active Overlays
 
 ```bash
-OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays/${AGENT}"
-ACTIVE_OVERLAYS=()
-for overlay_file in "$OVERLAY_DIR"/*.md; do
-    [[ -f "$overlay_file" ]] || continue
-    if _interspect_overlay_is_active "$overlay_file"; then
-        overlay_id=$(basename "$overlay_file" .md)
-        body=$(_interspect_overlay_body "$overlay_file")
-        preview=$(echo "$body" | head -c 120)
-        ACTIVE_OVERLAYS+=("$overlay_id|$preview")
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
     fi
-done
+    source "$INTERSPECT_LIB"
+fi
+ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
+OVERLAY_FILES=$(_interspect_project_files ".clavain/interspect/overlays/${AGENT}" .md) || exit 1
+ACTIVE_OVERLAYS=()
+if [[ -n "$OVERLAY_FILES" ]]; then
+    while IFS= read -r overlay_file; do
+        [[ -f "$overlay_file" ]] || continue
+        if _interspect_overlay_is_active "$overlay_file"; then
+            overlay_id=$(basename "$overlay_file" .md)
+            body=$(_interspect_overlay_body "$overlay_file")
+            preview=$(echo "$body" | head -c 120)
+            ACTIVE_OVERLAYS+=("$overlay_id|$preview")
+        fi
+    done <<< "$OVERLAY_FILES"
+fi
 ```
 
 ### Select Overlays to Disable
@@ -189,16 +235,28 @@ Canary monitoring closed for disabled overlays.
 ### List Active Tool Remediations
 
 ```bash
-ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
-TR_DIR="${ROOT}/.clavain/interspect/tool-remediations/${TOOL_SOURCE}"
+if ! declare -F _interspect_project_root >/dev/null 2>&1; then
+    INTERSPECT_LIB="${CLAUDE_PLUGIN_ROOT:-}/hooks/lib-interspect.sh"
+    [[ -f "$INTERSPECT_LIB" ]] || INTERSPECT_LIB=$(find ~/.claude/plugins/cache -path '*/interspect/*/hooks/lib-interspect.sh' -o -path '*/clavain/*/hooks/lib-interspect.sh' 2>/dev/null | head -1)
+    if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
+        echo "Error: Could not locate hooks/lib-interspect.sh" >&2
+        exit 1
+    fi
+    source "$INTERSPECT_LIB"
+fi
+ROOT=$(_interspect_project_root) || {
+    echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+    exit 1
+}
+TR_FILES=$(_interspect_project_files ".clavain/interspect/tool-remediations/${TOOL_SOURCE}" .md) || exit 1
 
-if [[ ! -d "$TR_DIR" ]]; then
+if [[ -z "$TR_FILES" ]]; then
     echo "No tool remediations found for ${TOOL_SOURCE}."
     exit 0
 fi
 
 ACTIVE_REMEDIATIONS=()
-for remediation_file in "$TR_DIR"/*.md; do
+while IFS= read -r remediation_file; do
     [[ -f "$remediation_file" ]] || continue
     if _interspect_overlay_is_active "$remediation_file"; then
         overlay_id=$(basename "$remediation_file" .md)
@@ -206,7 +264,7 @@ for remediation_file in "$TR_DIR"/*.md; do
         preview=$(echo "$body" | head -c 120)
         ACTIVE_REMEDIATIONS+=("$overlay_id|$preview")
     fi
-done
+done <<< "$TR_FILES"
 
 if [[ ${#ACTIVE_REMEDIATIONS[@]} -eq 0 ]]; then
     echo "No active tool remediations for ${TOOL_SOURCE}."

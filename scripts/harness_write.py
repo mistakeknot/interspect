@@ -44,6 +44,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from project_root import (
+    ProjectRootError,
+    default_db_path,
+    project_path,
+    resolve_project_root,
+)
+
 KINDS = ("memory", "prompt", "skill", "subagent")
 SCOPES = ("local", "global")
 ACTIONS = ("create", "update", "delete")
@@ -83,13 +93,19 @@ def db_path() -> Path:
     override = os.environ.get("INTERSPECT_DB")
     if override:
         return Path(override)
-    root = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    path = Path(root)
-    while path != path.parent:
-        if (path / ".clavain").is_dir() or (path / ".git").exists():
-            return path / ".clavain" / "interspect" / "interspect.db"
-        path = path.parent
-    return Path.cwd() / ".clavain" / "interspect" / "interspect.db"
+    return default_db_path(resolve_project_root())
+
+
+def project_name(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    try:
+        return str(resolve_project_root())
+    except ProjectRootError:
+        # INTERSPECT_DB works without a project; never record the CWD as one.
+        if os.environ.get("INTERSPECT_DB"):
+            return ""
+        raise
 
 
 def connect() -> sqlite3.Connection:
@@ -120,8 +136,10 @@ def make_id(kind: str, name: str, ts: str) -> str:
 def target_path(scope: str, kind: str, name: str, session_id: str | None) -> Path:
     if scope == "global":
         return GLOBAL_MEMORY_DIR / f"{name}.md"
-    base = db_path().parent / "harness" / "local" / (session_id or "unknown")
-    return base / f"{kind}__{name}.md"
+    rel = f"harness/local/{session_id or 'unknown'}/{kind}__{name}.md"
+    if os.environ.get("INTERSPECT_DB"):
+        return db_path().parent / rel
+    return project_path(resolve_project_root(), f".clavain/interspect/{rel}")
 
 
 def record_evidence_row(conn: sqlite3.Connection, row: dict) -> None:
@@ -187,7 +205,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     write_id = make_id(args.kind, args.name, ts)
     row = {
         "id": write_id, "ts": ts, "scope": args.scope, "session_id": args.session,
-        "project": args.project or os.getcwd(), "kind": args.kind, "name": args.name,
+        "project": project_name(args.project), "kind": args.kind, "name": args.name,
         "path": str(path), "action": args.action, "content": content,
         "prior_content": prior_content, "prior_existed": int(prior_existed),
         "evidence": evidence, "expected_outcome": expected,
@@ -361,7 +379,11 @@ def main() -> int:
     p.set_defaults(func=cmd_promote)
 
     args = parser.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ProjectRootError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -53,17 +53,11 @@ if ! command -v ic &>/dev/null; then
     exit 0
 fi
 CURSOR_KEY="interspect-interlab-mutation-cursor"
-# The cursor lives in shared global `ic state`. Save the real value and restore
-# it on exit so running this test never corrupts a production cursor (which
-# would cause duplicate re-ingest of real mutations on the next session-end).
-_SAVED_CURSOR=$(ic state get "$CURSOR_KEY" "global" 2>/dev/null || echo "")
-restore_cursor() {
-    if [[ -n "$_SAVED_CURSOR" ]]; then
-        echo "$_SAVED_CURSOR" | ic state set "$CURSOR_KEY" "global" 2>/dev/null || true
-    fi
-}
-trap 'restore_cursor; rm -rf "$TEST_DIR"' EXIT
-echo "0" | ic state set "$CURSOR_KEY" "global" 2>/dev/null || true
+# The cursor lives in this test project's own disposable kernel database. --db
+# keeps ic from finding a database in a folder above it.
+kernel() { (cd "$TEST_DIR" && ic --db=.clavain/intercore.db "$@"); }
+mkdir -p "$TEST_DIR/.clavain"
+kernel init >/dev/null
 
 echo "=== Allowlist ==="
 if _interspect_validate_hook_id "interspect-interlab-mutation"; then
@@ -133,7 +127,7 @@ assert_eq "re-run did not duplicate (still 2)" "$RERUN_ROWS" "2"
 
 echo ""
 echo "=== Cursor advanced to the max mutation id ==="
-CURSOR=$(ic state get "$CURSOR_KEY" "global" 2>/dev/null)
+CURSOR=$(kernel state get "$CURSOR_KEY" "global" 2>/dev/null)
 assert_eq "cursor advanced to 3" "$CURSOR" "3"
 
 echo ""
