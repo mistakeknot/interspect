@@ -5,7 +5,6 @@ Requires Python 3.12+ and SQLite JSON1. Direct database writers are trusted;
 persistent guards protect invariants, not provenance or actor authentication.
 """
 import json
-import os
 import re
 import sqlite3
 from pathlib import Path
@@ -545,12 +544,7 @@ def lift(db, fields, mode, actor=None, now=None):
     return db.execute('SELECT changes()').fetchone()[0]
 
 
-class RecordRefused(ValueError):
-    """The record itself can never be stored, so trying again would not help."""
-
-
-def classify(request):
-    """Check the raw request. Returns its source kind, confidence flag and gate fields."""
+def insert(db, request):
     if 'finding_key' in request:
         raise ValueError('caller supplied key')
     kind = request.get('source_kind', 'agent')
@@ -569,50 +563,9 @@ def classify(request):
                                       request.get('override_reason'), context)
         except ValueError:
             pass  # Known low-confidence diagnostic; no key and no witness identity.
-    return kind, low, fields
-
-
-# Which kernel, review and interlab records were already dealt with. It is written
-# together with the evidence, so a record read a second time is not stored twice.
-# Rows stay: a session that is still working may hold an old batch.
-INTAKE_SQL = ('CREATE TABLE IF NOT EXISTS interspect_intake ('
-              "record_key TEXT PRIMARY KEY, outcome TEXT NOT NULL CHECK(outcome IN ('stored','refused')), "
-              'ts TEXT NOT NULL)')
-
-
-def record_intake(db, key, outcome):
-    """Inside the caller's transaction. False if the record was already dealt with."""
-    if re.fullmatch(r'[0-9a-f]{64}', key, flags=re.ASCII) is None:
-        raise ValueError('invalid intake key')
-    db.execute(INTAKE_SQL)
-    db.execute('INSERT OR IGNORE INTO interspect_intake VALUES (?,?,?)',
-               (key, outcome, datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')))
-    return db.execute('SELECT changes()').fetchone()[0] == 1
-
-
-def refuse(db, key):
-    """Remember that a record cannot become evidence. Its content is not kept."""
-    db.execute('BEGIN IMMEDIATE')
-    try:
-        record_intake(db, key, 'refused')
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
-
-
-def insert(db, request):
-    try:
-        kind, low, fields = classify(request)
-    except (ValueError, TypeError) as error:
-        raise RecordRefused(type(error).__name__) from error
-    intake_key = request.get('intake_key')
     migrate(db, request.get('overrides_path'))
     db.execute('BEGIN IMMEDIATE')
     try:
-        if intake_key is not None and not record_intake(db, intake_key, 'stored'):
-            db.rollback()
-            return
         row = {key: request.get(key, '') for key in ('session_id', 'source', 'event',
             'override_reason', 'source_version', 'project')}
         for key, diagnostic in (('source', 'diagnostic_source'), ('event', 'diagnostic_event'),
@@ -642,10 +595,7 @@ def insert(db, request):
         if fields['gate_version'] == 2:
             row['gate_key'] = finding_key(db, fields['gate_scope'], fields['gate_scope_id'], fields['gate_finding_id'])
         columns = ','.join(row)
-        try:
-            db.execute(f"INSERT INTO evidence ({columns}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
-        except (UnicodeEncodeError, OverflowError, sqlite3.InterfaceError, sqlite3.ProgrammingError) as error:
-            raise RecordRefused(type(error).__name__) from error  # SQLite cannot hold one of the values
+        db.execute(f"INSERT INTO evidence ({columns}) VALUES ({','.join('?' for _ in row)})", tuple(row.values()))
         if fields['gate_version'] == 2:
             lift(db, fields, 'automatic')
         db.commit()
@@ -852,19 +802,11 @@ def main():
                           'see interspect_gate_override_review', file=sys.stderr)
             elif operation == 'insert':
                 if len(sys.argv) > 3:
-                    # A folder name need not be valid text; that is no fault of the record.
-                    project = os.fsencode(sys.argv[4]).decode('utf-8', 'replace')
-                    request.update(diagnostic_context=sys.argv[3], project=project,
+                    request.update(diagnostic_context=sys.argv[3], project=sys.argv[4],
                                    source_version=sys.argv[5], quarantine_until=sys.argv[6])
-                if len(sys.argv) > 7:
-                    request['intake_key'] = sys.argv[7]
-                if len(sys.argv) > 8:
-                    request['diagnostic_source'] = sys.argv[8]
                 if 'quarantine_until' in request:
                     request['quarantine_until'] = int(request['quarantine_until'])
                 insert(db, request)
-            elif operation == 'refuse':
-                refuse(db, request['intake_key'])
             elif operation == 'corroborate':
                 print(corroborate(db, request))
             else:
@@ -876,9 +818,6 @@ def main():
     except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as error:
         # Never print attacker-controlled values, database paths or partial counts.
         print('interspect gate: request failed (' + type(error).__name__ + ')', file=sys.stderr)
-        # The intake may pass a record that can never be stored, and no other.
-        if isinstance(error, RecordRefused) and len(sys.argv) > 7:
-            return 3
         return 2 if isinstance(error, sqlite3.Error) else 1
 
 

@@ -144,10 +144,6 @@ must handle failure without constructing paths such as `/.clavain/...`.
   project. A database is refused with its `-wal`, `-shm`, `-journal`, lock and cache
   files. The root itself may be a link, and `INTERSPECT_PRIVATE_DB` may point
   elsewhere.
-- **Positions:** a source's position moves only past records that were stored, or
-  that can never become evidence. Give `_interspect_gate_insert` a record key when a
-  retry is possible: the `interspect_intake` table stops a second copy. Positions
-  are checked as bytes in `scripts/interspect_intake.py`, before the shell sees them.
 - **Unknown counts:** print `unavailable (<reason>)`, never 0.
 - **Collectors:** `--limit` counts signals written, not rows examined, so rows
   without an answer stay pending and never hide later ones.
@@ -156,8 +152,8 @@ must handle failure without constructing paths such as `/.clavain/...`.
 - **Kernel (`ic`):** call it through `_interspect_ic`, never plain `ic`, which
   would pick a database at or above the current directory. A project without its
   own `.clavain/intercore.db` gets no kernel reads or cursor changes. A stored
-  position that `ic` could not read also pauses that source, because `ic` would
-  start again from 0 and repeat old events.
+  event position that `ic` could not read pauses all kernel evidence, because `ic`
+  would start again from 0 and repeat old events.
   Hooks do this silently; `/interspect:interspect-status` shows the reason
   (`_interspect_kernel_report`).
 - **`clavain-cli`:** it works on `$CLAVAIN_DIR/interspect`, so set `CLAVAIN_DIR` to

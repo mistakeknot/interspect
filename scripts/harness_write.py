@@ -142,19 +142,6 @@ def target_path(scope: str, kind: str, name: str, session_id: str | None) -> Pat
     return project_path(resolve_project_root(), f".clavain/interspect/{rel}")
 
 
-def recorded_path(row: sqlite3.Row) -> Path:
-    """The file a recorded write changed.
-
-    A default local file is found again beside this database, with the same
-    checks as when it was written. Any other path was named by the caller.
-    """
-    path = Path(row["path"])
-    default = f"/harness/local/{row['session_id'] or 'unknown'}/{row['kind']}__{row['name']}.md"
-    if row["scope"] == "local" and row["path"].endswith(default):
-        return target_path("local", row["kind"], row["name"], row["session_id"])
-    return path
-
-
 def record_evidence_row(conn: sqlite3.Connection, row: dict) -> None:
     """Mirror the write into interspect's evidence table.
 
@@ -288,7 +275,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         print(f"already rolled back: {args.id}", file=sys.stderr)
         return 1
 
-    path = recorded_path(row)
+    path = Path(row["path"])
     if row["prior_existed"]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(row["prior_content"] or "")

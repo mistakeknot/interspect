@@ -34,7 +34,6 @@
 [[ -n "${_LIB_INTERSPECT_LOADED:-}" ]] && return 0
 _LIB_INTERSPECT_LOADED=1
 _INTERSPECT_GATE_MODULE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/interspect_gate.py"
-_INTERSPECT_INTAKE_MODULE="${_INTERSPECT_GATE_MODULE%/*}/interspect_intake.py"
 
 # Low-confidence gate sentinel (Option A): quarantine_until
 # value used for evidence flagged context.low_confidence=true, so it never
@@ -340,7 +339,18 @@ _interspect_run_id() {
     local root project
     root=$(_interspect_project_root) || return 0
     project=$(_interspect_ic --json run list --active 2>/dev/null |
-        python3 "$_INTERSPECT_INTAKE_MODULE" run-project "$root" 2>/dev/null) || project="$root"
+        python3 -c '
+import json, os, sys
+
+# ic compares paths as text and lists the newest run first.
+for run in json.load(sys.stdin):
+    path = run.get("project_dir")
+    if (isinstance(path, str) and os.path.isabs(path) and "\n" not in path
+            and os.path.isdir(path) and os.path.samefile(path, sys.argv[1])):
+        print(path)
+        sys.exit(0)
+sys.exit(1)
+' "$root" 2>/dev/null) || project="$root"
     _interspect_ic run current --project="$project" 2>/dev/null || true
 }
 
@@ -367,78 +377,81 @@ _interspect_receipt_count() {
     fi
 }
 
-# Where each source keeps its position in the kernel: its key and scope.
-_interspect_position_key() {
-    case "$1" in
-        events) printf '%s\n' "cursor interspect-consumer" ;;
-        review) printf '%s\n' "interspect-disagreement-review-cursor global" ;;
-        interlab) printf '%s\n' "interspect-interlab-mutation-cursor global" ;;
-        *) return 1 ;;
-    esac
+# Succeeds when ic can read the whole event position on stdin. If any part is
+# invalid, ic silently starts every source again from 0. It matches names without
+# regard to case and takes whole numbers only, so 1.0 is invalid. A source missing
+# from an older position counts as 0, but phase and dispatch have always been there.
+_interspect_event_position_valid() {
+    python3 -c '
+import json, sys
+
+SOURCES = {"phase", "dispatch", "interspect", "discovery", "review", "coordination"}
+
+class Pairs(list):
+    pass
+
+def refuse(value):
+    raise ValueError(value)
+
+try:
+    position = json.loads(sys.stdin.buffer.read().decode("utf-8"),
+                          object_pairs_hook=Pairs, parse_constant=refuse)
+except (ValueError, RecursionError):
+    sys.exit(1)
+if not isinstance(position, Pairs):
+    sys.exit(1)
+known = [(k.casefold(), v) for k, v in position if k.casefold() in SOURCES]
+valid = all(type(v) is int and 0 <= v < 2**63 for _, v in known)
+names = [k for k, _ in known]
+unique = len(names) == len(set(names))
+sys.exit(0 if valid and unique and {"phase", "dispatch"} <= set(names) else 1)
+' 2>/dev/null
 }
 
-# Prints the saved position of a source: events, review or interlab. Read-only.
-# Returns 1 if it was never set, 2 if it cannot be read or is invalid. ic's output
-# goes straight to the check, because the shell would drop NUL bytes from it.
-_interspect_position() {
-    local kind="$1" key scope
-    read -r key scope <<< "$(_interspect_position_key "$kind")"
+# Read-only. Returns 0 if the kernel event cursor is readable, 1 if it was never
+# registered, 2 if it cannot be read or is invalid.
+_interspect_event_cursor_state() {
+    # Straight to the check: a shell variable would drop NUL bytes from it.
     (
-        _interspect_ic state get "$key" "$scope" 2>/dev/null |
-            python3 "$_INTERSPECT_INTAKE_MODULE" position "$kind" 2>/dev/null
+        _interspect_ic state get cursor interspect-consumer 2>/dev/null | _interspect_event_position_valid
         rc=("${PIPESTATUS[@]}")
         [[ "${rc[0]}" -ne 1 ]] || exit 1
         [[ "${rc[0]}" -eq 0 && "${rc[1]}" -eq 0 ]] || exit 2
     )
 }
 
-# Registers the durable kernel event position if the project's kernel lacks it.
-# Registering resets it to 0, so an unreadable one must not trigger it.
-# Fails when no registered, readable position can be confirmed.
+# Registers the durable kernel event cursor if the project's kernel lacks it.
+# Registering resets the position to 0, so an unreadable one must not trigger it.
+# Fails when no registered cursor with a readable position can be confirmed.
 _interspect_ensure_kernel_cursor() {
     local rc=0
-    _interspect_position events >/dev/null || rc=$?
+    _interspect_event_cursor_state || rc=$?
     [[ "$rc" -eq 1 ]] || return "$rc"
     _interspect_ic events cursor register interspect-consumer --durable >/dev/null 2>&1
 }
 
-# Moves a source's position past the records in $2 ("<source> <id>" lines), all of
-# which must be settled. It starts from the position saved now, not the one read
-# before, and never goes back. If it cannot be saved, the records are read again
-# next time and recognised.
-_interspect_position_advance() {
-    local kind="$1" settled="$2" key scope saved moved rc=0
-    [[ -n "$settled" ]] || return 0
-    saved=$(_interspect_position "$kind") || rc=$?
-    [[ "$rc" -ne 1 || "$kind" == events ]] || { saved=0; rc=0; }
-    [[ "$rc" -eq 0 ]] || return 1
-    moved=$(printf '%s' "$settled" | python3 "$_INTERSPECT_INTAKE_MODULE" advance "$kind" "$saved") || return 1
-    [[ -n "$moved" ]] || return 0
-    read -r key scope <<< "$(_interspect_position_key "$kind")"
-    printf '%s\n' "$moved" | _interspect_ic state set "$key" "$scope" >/dev/null 2>&1
+# Prints an `ic state` cursor, or 0 if it was never set. Fails when it cannot be
+# read, because starting again from 0 would ingest old rows twice.
+_interspect_kernel_cursor_get() {
+    local value rc=0
+    value=$(_interspect_ic state get "$1" "global" 2>/dev/null) || rc=$?
+    [[ "$rc" -eq 1 ]] && { value=0; rc=0; }
+    [[ "$rc" -eq 0 && "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+    printf '%s\n' "$value"
 }
 
 # Prints on stderr why kernel evidence is not being read, if it is not. Read-only.
 _interspect_kernel_report() {
-    local rc kind key scope refused
-    if _interspect_kernel_ready; then
-        for kind in events review interlab; do
-            rc=0
-            _interspect_position "$kind" >/dev/null || rc=$?
-            [[ "$rc" -eq 2 ]] || continue
-            read -r key scope <<< "$(_interspect_position_key "$kind")"
-            if [[ "$kind" == events ]]; then
-                echo "interspect: kernel events paused: the position '$scope' cannot be read" >&2
-            else
-                echo "interspect: evidence paused: the position '$key' cannot be read" >&2
-            fi
-        done
+    local rc=0 key
+    _interspect_kernel_ready || return 0
+    _interspect_event_cursor_state || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        echo "interspect: kernel events paused, and with them review events and interlab results: the position 'interspect-consumer' cannot be read" >&2
     fi
-    refused=$(sqlite3 -readonly "${_INTERSPECT_DB:-}" \
-        "SELECT COUNT(*) FROM interspect_intake WHERE outcome='refused';" 2>/dev/null) || refused=0
-    if [[ "$refused" -gt 0 ]] 2>/dev/null; then
-        echo "interspect: $refused kernel, review or interlab record(s) could not be used as evidence and were skipped" >&2
-    fi
+    for key in interspect-disagreement-review-cursor interspect-interlab-mutation-cursor; do
+        _interspect_kernel_cursor_get "$key" >/dev/null ||
+            echo "interspect: evidence paused: the position '$key' cannot be read" >&2
+    done
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -2953,116 +2966,38 @@ _interspect_check_canaries() {
 
 # ─── Kernel Event Consumer ───────────────────────────────────────────────────
 
-# Consume the project's kernel, review and interlab evidence (one-shot batch).
-# Called at session start to catch up on events since last session. Each source has
-# its own position, so one that is empty or unreadable does not hold up the others.
-# Fails if any source could not be read or stored; that source then waits.
+# Consume kernel events (phase/dispatch) from intercore event store (one-shot batch).
+# Called at session start to catch up on events since last session.
+# Uses ic events tail with --consumer for automatic cursor tracking.
 # Args: $1=session_id
 _interspect_consume_kernel_events() {
-    local session_id="$1" rc=0
+    local session_id="$1"
 
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 0
 
-    _interspect_consume_event_stream "$session_id" || rc=1
-    _interspect_consume_review_events "$session_id" || rc=1
-    _interspect_consume_interlab_mutations "$session_id" || rc=1
-    return "$rc"
-}
+    # ic reads from event 0 when it cannot read the cursor, which would ingest old
+    # rows twice, so confirm the cursor first.
+    _interspect_ensure_kernel_cursor || return 0
 
-# Reads one source, stores its records, then moves its position past those that are
-# settled: stored, or refused because of their own content. After the first failed
-# write nothing more is stored from that source, so its position never passes a
-# record that is still missing. Reading changes nothing in the kernel. A record
-# already stored by an interrupted run is recognised by its key.
-# Args: $1=events|review|interlab $2=session_id $3=function that prints the records
-#       after the position it is given
-_interspect_consume_source() {
-    local kind="$1" session_id="$2" reader="$3"
-    local position steps step source id key request diagnostic label
-    local failed=" " settled="" count=0 rc=0
-    _interspect_kernel_ready 2>/dev/null || return 0
-    if [[ "$kind" == events ]]; then
-        _interspect_ensure_kernel_cursor || rc=2
-    fi
-    if [[ "$rc" -eq 0 ]]; then
-        position=$(_interspect_position "$kind") || rc=$?
-        [[ "$rc" -ne 1 || "$kind" == events ]] || { position=0; rc=0; }
-    fi
-    if [[ "$rc" -ne 0 ]]; then
-        echo "interspect: $kind evidence paused: its position cannot be read" >&2
-        return 0
-    fi
-    steps=$(
-        "$reader" "$position" 2>/dev/null |
-            python3 "$_INTERSPECT_INTAKE_MODULE" plan "$kind" "$position" "$session_id"
-        [[ "${PIPESTATUS[*]}" == "0 0" ]]
-    ) || {
-        echo "interspect: $kind evidence could not be read; its position was not moved" >&2
-        return 1
-    }
-    [[ -n "$steps" ]] || return 0
+    # One-shot query: events since last consumer cursor position
+    local events_json
+    events_json=$(_interspect_ic events tail --all --consumer=interspect-consumer --limit=100 2>/dev/null) || return 0
+    [[ -z "$events_json" ]] && return 0
 
-    while IFS=$'\t' read -r step source id key request diagnostic label; do
-        [[ "$failed" != *" $source "* ]] || continue
-        rc=0
-        case "$step" in
-            store)
-                [[ "$label" != - ]] || label=""
-                _interspect_gate_insert "$request" "$diagnostic" "$key" "$label" </dev/null || rc=$?
-                [[ "$rc" -ne 3 ]] || { rc=0; _interspect_intake_refuse "$key" || rc=$?; }
-                ;;
-            refuse) _interspect_intake_refuse "$key" || rc=$? ;;
-            done)
-                settled+="$source $id"$'\n'
-                # Saved along the way too, so that a hook stopped halfway through
-                # a slow batch does not have to start it again.
-                if (( ++count % 25 == 0 )) && _interspect_position_advance "$kind" "$settled"; then
-                    settled=""
-                fi
-                ;;
-            *) rc=1 ;;
-        esac
-        if [[ "$rc" -ne 0 ]]; then
-            failed+="$source "
-            echo "interspect: evidence from '$source' could not be stored; it will be tried again" >&2
-        fi
-    done <<< "$steps"
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
 
-    if ! _interspect_position_advance "$kind" "$settled"; then
-        echo "interspect: the position of $kind evidence could not be saved; its records will be read again but not stored twice" >&2
-        return 1
-    fi
-    [[ "$failed" == " " ]]
-}
+        local request
+        request=$(printf '%s' "$line" | python3 "$_INTERSPECT_GATE_MODULE" kernel-event "$session_id") || continue
+        _interspect_gate_insert "$request" "$request" || return $?
+    done <<< "$events_json"
 
-# Notes that a record can never become evidence, so that the ones after it can be
-# read. The number of such records is shown by /interspect:interspect-status.
-_interspect_intake_refuse() {
-    printf '{"intake_key":"%s"}' "$1" |
-        python3 "$_INTERSPECT_GATE_MODULE" refuse "${_INTERSPECT_DB:-$(_interspect_db_path)}"
-}
+    # Poll review events via separate query (not in UNION ALL)
+    _interspect_consume_review_events || true
 
-# No --limit that cuts the list: ic orders records by time, not id, so a cut list
-# can leave out a lower id than those it holds, and the position would pass it.
-_INTERSPECT_READ_ALL=1000000000000
-
-# Prints the kernel events after a position. Without --consumer, ic saves nothing.
-# It has no --since for its interspect source, so those events always start at 0 and
-# the intake drops the ones already read.
-_interspect_read_event_stream() {
-    local ids phase dispatch interspect discovery review coordination
-    # The position was printed by the intake: always these six numbers in this order.
-    ids="${1//[!0-9,]/}"
-    IFS=, read -r phase dispatch interspect discovery review coordination <<< "$ids"
-    _interspect_ic events tail --all --limit="$_INTERSPECT_READ_ALL" \
-        --since-phase="$phase" --since-dispatch="$dispatch" --since-discovery="$discovery" \
-        --since-review="$review" --since-coordination="$coordination"
-}
-
-# Args: $1=session_id
-_interspect_consume_event_stream() {
-    _interspect_consume_source events "$1" _interspect_read_event_stream
+    # Poll interlab mutation outcomes (separate SQLite store, not the ic bus)
+    _interspect_consume_interlab_mutations "$session_id" || true
 }
 
 # Process a disagreement_resolved event from the kernel review_events table.
@@ -3086,13 +3021,48 @@ _interspect_process_execution_defect() {
     _interspect_gate_insert "$request" "$request"
 }
 
-# Review events are stored in more detail than the event stream gives.
-_interspect_read_review_events() {
-    _interspect_ic events list-review --since="$1" --limit="$_INTERSPECT_READ_ALL"
-}
-
+# Consume review events from kernel and convert to interspect evidence.
+# Uses ic state for cursor persistence (separate from the event cursor system,
+# since review events are not in the UNION ALL stream).
 _interspect_consume_review_events() {
-    _interspect_consume_source review "${1:-unknown}" _interspect_read_review_events
+
+    local cursor_key="interspect-disagreement-review-cursor"
+    local since_review
+    since_review=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
+
+    # Query review events directly via dedicated ListReviewEvents query
+    local events_output
+    events_output=$(_interspect_ic events list-review --since="$since_review" --limit=100 2>/dev/null) || return 0
+
+    [[ -z "$events_output" ]] && return 0
+
+    local max_id="$since_review"
+    while IFS= read -r event_line; do
+        [[ -z "$event_line" ]] && continue
+
+        # Dispatch by event_type
+        local evt_type
+        evt_type=$(echo "$event_line" | jq -r '.event_type // "disagreement_resolved"') || evt_type="disagreement_resolved"
+        case "$evt_type" in
+            execution_defect)
+                _interspect_process_execution_defect "$event_line" || true
+                ;;
+            *)
+                _interspect_process_disagreement_event "$event_line" || true
+                ;;
+        esac
+
+        local event_id
+        event_id=$(echo "$event_line" | jq -r '.id // 0') || continue
+        if [[ "$event_id" -gt "$max_id" ]]; then
+            max_id="$event_id"
+        fi
+    done <<< "$events_output"
+
+    # Persist cursor
+    if [[ "$max_id" != "$since_review" ]]; then
+        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
+    fi
 }
 
 # Consume interlab mutation outcomes into interspect evidence.
@@ -3109,23 +3079,72 @@ _interspect_consume_review_events() {
 # event "mutation_best" — _interspect_get_classified_patterns already groups and
 # classifies ALL evidence by (source,event), so these surface in analysis.
 #
-# interlab's DB is separate from the ic bus; its position is kept in the kernel.
+# Cursor is the max mutations.id seen, persisted via `ic state` (same mechanism
+# as the review-event consumer; interlab's DB is separate from the ic bus).
 _interspect_consume_interlab_mutations() {
+    local session_id="$1"
     command -v sqlite3 &>/dev/null || return 0
-    [[ -f "$(_interspect_interlab_db)" ]] || return 0
-    _interspect_consume_source interlab "$1" _interspect_read_interlab_mutations
-}
 
-# interlab's mutation store (mirrors interlab DefaultDBPath()).
-_interspect_interlab_db() {
-    printf '%s\n' "${INTERLAB_MUTATIONS_DB:-$HOME/.local/share/interlab/mutations.db}"
-}
+    # interlab's mutation store (mirrors interlab DefaultDBPath()).
+    local mutations_db="${INTERLAB_MUTATIONS_DB:-$HOME/.local/share/interlab/mutations.db}"
+    [[ -f "$mutations_db" ]] || return 0
 
-# Winning mutations, oldest first. -json keeps quotes and newlines intact.
-_interspect_read_interlab_mutations() {
-    sqlite3 -readonly -json "$(_interspect_interlab_db)" \
+    local cursor_key="interspect-interlab-mutation-cursor"
+    local since_id
+    since_id=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
+
+    # New winning mutations since the cursor, oldest-first so the cursor advances
+    # monotonically. -json keeps hypotheses with quotes/newlines intact.
+    local rows
+    rows=$(sqlite3 -json "$mutations_db" \
         "SELECT id, task_type, hypothesis, quality_signal, campaign_id, created_at
-         FROM mutations WHERE is_new_best = 1 AND id > $1 ORDER BY id ASC LIMIT 100;"
+         FROM mutations
+         WHERE is_new_best = 1 AND id > $since_id
+         ORDER BY id ASC
+         LIMIT 100;" 2>/dev/null) || return 0
+    [[ -z "$rows" || "$rows" == "[]" ]] && return 0
+
+    local max_id="$since_id"
+    # Walk each row as a compact JSON object emitted one-per-line by jq.
+    while IFS= read -r row; do
+        [[ -z "$row" ]] && continue
+
+        local mid task_type hypothesis quality campaign created
+        mid=$(echo "$row" | jq -r '.id // 0' 2>/dev/null) || continue
+        task_type=$(echo "$row" | jq -r '.task_type // ""' 2>/dev/null) || task_type=""
+        hypothesis=$(echo "$row" | jq -r '.hypothesis // ""' 2>/dev/null) || hypothesis=""
+        quality=$(echo "$row" | jq -r '.quality_signal // 0' 2>/dev/null) || quality="0"
+        campaign=$(echo "$row" | jq -r '.campaign_id // ""' 2>/dev/null) || campaign=""
+        created=$(echo "$row" | jq -r '.created_at // ""' 2>/dev/null) || created=""
+
+        [[ -z "$task_type" ]] && continue
+
+        local context
+        context=$(jq -n \
+            --arg hypothesis "$hypothesis" \
+            --argjson quality "$quality" \
+            --arg campaign "$campaign" \
+            --arg created "$created" \
+            --argjson mutation_id "$mid" \
+            '{mutation_id:$mutation_id,hypothesis:$hypothesis,quality_signal:$quality,campaign_id:$campaign,created_at:$created}' \
+            2>/dev/null) || continue
+
+        # source_kind=pattern (10th arg): a mutation is a pattern, not an agent.
+        _interspect_insert_evidence \
+            "$session_id" "interlab:${task_type}" "mutation_best" \
+            "" "$context" "interspect-interlab-mutation" \
+            "$mid" "mutations" "" "pattern" \
+            2>/dev/null || true
+
+        if [[ "$mid" -gt "$max_id" ]]; then
+            max_id="$mid"
+        fi
+    done < <(echo "$rows" | jq -c '.[]' 2>/dev/null)
+
+    # Persist cursor only if it advanced.
+    if [[ "$max_id" != "$since_id" ]]; then
+        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
+    fi
 }
 
 # Get a summary of all canaries (for status display).
@@ -3321,18 +3340,12 @@ _interspect_migrate_gate() {
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" migrate "$_INTERSPECT_DB"
 }
 
-# With an intake key, a record is stored at most once, and status 3 means that its
-# own content rules it out, so trying again would not help.
-# Args: $1=request JSON $2=diagnostic $3=intake key (optional) $4=source label (optional)
 _interspect_gate_insert() {
-    local request="$1" diagnostic="$2" key="${3:-}" label="${4:-}" db
+    local request="$1" diagnostic="$2" db
     db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 1
-    diagnostic=$(_interspect_sanitize "$diagnostic") || return "$(( ${#key} ? 3 : 1 ))"
+    diagnostic=$(_interspect_sanitize "$diagnostic") || return $?
     diagnostic=$(_interspect_redact_secrets "$diagnostic") || return $?
-    if [[ -n "$label" ]]; then
-        label=$(_interspect_sanitize "$label") || return 3
-    fi
     local hours="${INTERSPECT_QUARANTINE_HOURS:-48}" quarantine=0
     if [[ "$hours" -gt 0 ]] 2>/dev/null; then
         quarantine=$(( $(date +%s) + hours * 3600 ))
@@ -3341,7 +3354,7 @@ _interspect_gate_insert() {
     project=$(_interspect_project_name 2>/dev/null) || project=""
     commit_sha=$(_interspect_project_commit_short 2>/dev/null) || commit_sha=""
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" insert "$db" "$diagnostic" \
-        "$project" "$commit_sha" "$quarantine" ${key:+"$key"} ${label:+"$label"}
+        "$project" "$commit_sha" "$quarantine"
 }
 
 # Insert an evidence row with sanitization.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One project's files are never read or written as another's, and evidence is
-# neither lost nor stored twice. Every case uses its own throwaway project.
+# One project's files are never read or written as another's, and a position that
+# cannot be read stops reading instead of starting again. Every case uses its own throwaway project.
 set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TEST_DIR=$(mktemp -d)
@@ -123,71 +123,15 @@ for bad in "CAST('$SAVED' AS BLOB)||x'00'" "x'00'||CAST('$SAVED' AS BLOB)" "CAST
     "'{\"phase\":0,\"dispatch\":0,\"review\":1,\"review\":0}'" "'{\"phase\":0,\"dispatch\":0,\"\\u0052eview\":0}'" \
     "'{\"phase\":0,\"dispatch\":0,\"review\":1e0}'"; do
     set_position "$bad"; before=$(hex)
-    has "paused at $bad" "$(consume)" "position cannot be read"
+    consume >/dev/null
+    has "paused at $bad" "$(lib _interspect_kernel_report)" "kernel events paused"
     check "nothing is stored again" "$(rows)" "$SEEN"
     check "its bytes are kept" "$(hex)" "$before"
 done
 set_position "'$SAVED'"; review two; consume >/dev/null
 check "reading goes on once it is repaired" "$(rows)" 4
 
-echo "=== 4. Whole-number positions go up to 9223372036854775807 ==="
-for value in 1000000000000000000 9223372036854775806 9223372036854775807; do
-    q "$P/$KERNEL" "UPDATE state SET payload='$value' WHERE key='interspect-disagreement-review-cursor'"
-    check "$value is accepted" "$(lib '_interspect_position review')" "$value"
-done
-for value in 9223372036854775808 99999999999999999999 -1 1.0 1e3 01 '"5"' true; do
-    q "$P/$KERNEL" "UPDATE state SET payload='$value' WHERE key='interspect-disagreement-review-cursor'"
-    check "$value is refused" \
-        "$(lib '_interspect_position review >/dev/null 2>&1 && echo accepted || echo refused')" refused
-done
-
-echo "=== 5. A position never passes a record that was not stored ==="
-project stored; for i in 1 2 3; do review "find-$i"; done
-export INTERLAB_MUTATIONS_DB="$TEST_DIR/mutations.db"
-q "$INTERLAB_MUTATIONS_DB" "CREATE TABLE mutations (id INTEGER PRIMARY KEY, task_type TEXT, hypothesis TEXT, quality_signal REAL, campaign_id TEXT, created_at TEXT, is_new_best INTEGER);
-    INSERT INTO mutations VALUES (1,'t','find-1',0.5,'c','2026-01-01',1),(2,'t','find-2',0.6,'c','2026-01-02',1),(3,'t','find-3',0.7,'c','2026-01-03',1);"
-lib _interspect_ensure_db >/dev/null
-DB="$P/$STATE/interspect.db"
-q "$DB" "CREATE TRIGGER t BEFORE INSERT ON evidence WHEN new.context LIKE '%find-2%' BEGIN SELECT RAISE(ABORT,'no'); END;"
-has "a failed write is reported" "$(consume)" "rc=1"
-check "the review position stops before the failed record" "$(position interspect-disagreement-review-cursor global)" 1
-check "the interlab position stops before the failed record" "$(position interspect-interlab-mutation-cursor global)" 1
-check "the event position stops before the failed record" "$(position | jq .review)" 1
-consume >/dev/null
-check "trying again stores nothing twice" "$(rows)" 3
-q "$DB" "DROP TRIGGER t"
-has "the next pass succeeds" "$(consume)" "rc=0"
-check "every record is stored once" \
-    "$(q "$DB" "SELECT COUNT(*) || ' ' || COUNT(DISTINCT source||event||context) FROM evidence")" "9 9"
-# A run that stopped after storing, before it saved its positions.
-for key in interspect-disagreement-review-cursor interspect-interlab-mutation-cursor; do
-    q "$P/$KERNEL" "UPDATE state SET payload='0' WHERE key='$key'"
-done
-q "$P/$KERNEL" "UPDATE state SET payload='{\"phase\":0,\"dispatch\":0}' WHERE key='cursor'"
-consume >/dev/null
-check "records of an interrupted run are not stored again" "$(rows)" 9
-check "and the position moves past them" "$(position interspect-disagreement-review-cursor global)" 3
-review find-4
-q "$P/$KERNEL" "CREATE TRIGGER s BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'no'); END;
-    CREATE TRIGGER s2 BEFORE INSERT ON state BEGIN SELECT RAISE(ABORT,'no'); END;"
-consume >/dev/null; consume >/dev/null
-check "records whose position cannot be saved are stored once" "$(rows)" 11
-check "and the position is still the old one" "$(position interspect-disagreement-review-cursor global)" 3
-q "$P/$KERNEL" "DROP TRIGGER s; DROP TRIGGER s2"
-q "$DB" "ALTER TABLE evidence RENAME TO evidence_gone"; review find-5
-lib '_interspect_consume_kernel_events s1' >/dev/null
-check "no position passes a record while evidence has no table" \
-    "$(position interspect-disagreement-review-cursor global | awk '{print ($1 < 5)}')" 1
-export INTERLAB_MUTATIONS_DB="$TEST_DIR/none.db"
-project stopped; review first
-COLUMNS_=$(q "$P/$KERNEL" "SELECT group_concat(name) FROM pragma_table_info('review_events') WHERE name <> 'id'")
-q "$P/$KERNEL" "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<39)
-    INSERT INTO review_events($COLUMNS_) SELECT $COLUMNS_ FROM review_events, n"
-lib '_interspect_ensure_db; stored=0; _interspect_gate_insert() { (( ++stored <= 30 )) || kill -9 $$; }
-    _interspect_consume_source review s1 _interspect_read_review_events' >/dev/null 2>&1
-check "a batch stopped halfway keeps most of its progress" "$(position interspect-disagreement-review-cursor global)" 25
-
-echo "=== 6. Receipts that cannot be counted are 'unavailable', not 0 ==="
+echo "=== 4. Receipts that cannot be counted are 'unavailable', not 0 ==="
 receipts() { lib _interspect_receipt_count; }
 project receipts
 TABLE=$(q "$P/$KERNEL" "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%receipt%' LIMIT 1")
@@ -237,7 +181,7 @@ for command in "interspect-reset SESSION_COUNT=" "interspect-status CANARY_COUNT
     has "$name does not call an unreadable database empty" "$(lib "$script")" "unavailable "
 done
 
-echo "=== 7. A session finds its run however the project is spelled ==="
+echo "=== 5. A session finds its run however the project is spelled ==="
 project "run  x "; RUN=$(k run create --project="$P" --goal=x); RUN_P="$P"
 ln -s "$P" "$TEST_DIR/run-alias"
 n=0

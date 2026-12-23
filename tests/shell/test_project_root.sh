@@ -928,7 +928,7 @@ if (( HAVE_IC )); then
     assert_ok "interspect-status says that event reading is paused" "$?"
     assert_eq "interspect-status leaves the position alone" "$(get_event_cursor)" "$bad"
 
-    # The three sources are read independently: this one's position is still fine.
+    # Review events and interlab results are read after the event stream, so they wait too.
     emit_review() {
         kernel "$KA" events emit --source=review --type=disagreement_resolved \
             --context='{"finding_id":"'"$1"'","agents":{"fd-safety":"high","fd-quality":"low"},"resolution":"discarded","dismissal_reason":"agent_wrong","chosen_severity":"low","impact":"decision_changed"}' >/dev/null
@@ -938,17 +938,18 @@ if (( HAVE_IC )); then
         INSERT INTO mutations VALUES (1,'speed','h1',0.5,'c','2026-01-01',1);"
     emit_review find-late
     session_hook "$KA" "$KA" k-indep "INTERLAB_MUTATIONS_DB=$MUT"
-    assert_eq "review events are read while the event position is unreadable" "$(evidence "$KA" "context LIKE '%find-late%'")" "1"
-    assert_eq "interlab results are read while the event position is unreadable" "$(evidence "$KA" "source='interlab:speed'")" "1"
+    assert_eq "review events wait while the event position is unreadable" "$(evidence "$KA" "context LIKE '%find-late%'")" "0"
+    assert_eq "interlab results wait while the event position is unreadable" "$(evidence "$KA" "source='interlab:speed'")" "0"
 
     set_event_cursor "$GOOD_CURSOR"
-    session_hook "$KA" "$KA" k-drain
+    session_hook "$KA" "$KA" k-drain "INTERLAB_MUTATIONS_DB=$MUT"
+    assert_eq "a waiting review event is stored once for its agent" "$(evidence "$KA" "source_table='review_events' AND context LIKE '%find-late%'")" "1"
+    assert_eq "a waiting interlab result is stored" "$(evidence "$KA" "source='interlab:speed'")" "1"
     sqlite3 "$MUT" "INSERT INTO mutations VALUES (2,'speed','h2',0.6,'c','2026-01-02',1);"
-    session_hook "$KA" "$KA" k-quiet "INTERLAB_MUTATIONS_DB=$MUT"
-    assert_eq "interlab results are read when there is no kernel event" "$(evidence "$KA" "source='interlab:speed'")" "2"
     # A review event also appears in the event stream, so count only its per-agent row.
     emit_review find-later
-    session_hook "$KA" "$KA" k-review
+    session_hook "$KA" "$KA" k-review "INTERLAB_MUTATIONS_DB=$MUT"
+    assert_eq "the next interlab result is stored with the next event" "$(evidence "$KA" "source='interlab:speed'")" "2"
     assert_eq "a review event is stored once for its agent" "$(evidence "$KA" "source_table='review_events' AND context LIKE '%find-later%'")" "1"
 
     # Cursors written before a kernel gained a new event source lack its field.
