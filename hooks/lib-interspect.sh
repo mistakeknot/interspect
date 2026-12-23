@@ -437,7 +437,9 @@ _interspect_kernel_cursor_get() {
     local value rc=0
     value=$(_interspect_ic state get "$1" "global" 2>/dev/null) || rc=$?
     [[ "$rc" -eq 1 ]] && { value=0; rc=0; }
-    [[ "$rc" -eq 0 && "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
+    [[ "$rc" -eq 0 && "$value" =~ ^(0|[1-9][0-9]{0,18})$ ]] || return 1
+    # The largest position ic can hold. Digits of equal length compare as text.
+    [[ "${#value}" -lt 19 || ! "$value" > 9223372036854775807 ]] || return 1
     printf '%s\n' "$value"
 }
 

@@ -130,8 +130,44 @@ for bad in "CAST('$SAVED' AS BLOB)||x'00'" "x'00'||CAST('$SAVED' AS BLOB)" "CAST
 done
 set_position "'$SAVED'"; review two; consume >/dev/null
 check "reading goes on once it is repaired" "$(rows)" 4
+REVIEW_AT="key='interspect-disagreement-review-cursor'"
+number() { lib '_interspect_kernel_cursor_get interspect-disagreement-review-cursor 2>/dev/null || echo refused'; }
+for value in 1000000000000000000 9223372036854775806 9223372036854775807; do
+    q "$P/$KERNEL" "UPDATE state SET payload='$value' WHERE $REVIEW_AT"
+    check "$value is accepted" "$(number)" "$value"
+done
+for value in 9223372036854775808 99999999999999999999 -1 1.0 1e3 01 '"5"' true; do
+    q "$P/$KERNEL" "UPDATE state SET payload='$value' WHERE $REVIEW_AT"
+    check "$value is refused" "$(number)" refused
+done
 
-echo "=== 4. Receipts that cannot be counted are 'unavailable', not 0 ==="
+echo "=== 4. A linked history folder is neither pruned nor added to ==="
+project hist-other; HIST="$P/$STATE/calibration-history"; mkdir -p "$HIST"
+echo '{}' > "$HIST/old.json"; touch -d '2 years ago' "$HIST/old.json" 2>/dev/null || touch -t 202001010000 "$HIST/old.json"
+write_scores() { # project folder
+    (cd "$TEST_DIR" && python3 - "$REPO_ROOT/scripts" "$1/$STATE" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from routing_calibration_writer import _archive_best_effort
+_archive_best_effort(Path(sys.argv[2]) / "routing-calibration.json", b"{}")
+PY
+    )
+}
+project hist-linked; mkdir -p "$P/$STATE"; ln -s "$HIST" "$P/$STATE/calibration-history"
+write_scores "$P"
+check "the other project's history is unchanged" "$(ls "$HIST")" old.json
+bare elsewhere; ELSEWHERE="$P"; P="$TEST_DIR/hist-linked"
+# Its own home: scoring runs at most once a day in each.
+(cd "$ELSEWHERE" && printf '{"session_id":"h1"}' | HOME="$TEST_DIR/home2" CLAUDE_PROJECT_DIR="$P" bash "$REPO_ROOT/hooks/interspect-session.sh" >/dev/null 2>&1)
+for _ in $(seq 100); do [[ -s "$P/$STATE/routing-calibration.json" ]] && break; sleep 0.1; done
+check "a session started elsewhere scored the selected project" "$([[ -s "$P/$STATE/routing-calibration.json" ]] && echo yes)" yes
+sleep 0.5
+check "and left the other project's history alone" "$(ls "$HIST")" old.json
+write_scores "$TEST_DIR/hist-other"
+check "a project's own history is still pruned and added to" "$(ls "$HIST" | grep -c old.json) $(ls "$HIST" | wc -l | tr -d ' ')" "0 1"
+
+echo "=== 5. Receipts that cannot be counted are 'unavailable', not 0 ==="
 receipts() { lib _interspect_receipt_count; }
 project receipts
 TABLE=$(q "$P/$KERNEL" "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE '%receipt%' LIMIT 1")
@@ -181,7 +217,7 @@ for command in "interspect-reset SESSION_COUNT=" "interspect-status CANARY_COUNT
     has "$name does not call an unreadable database empty" "$(lib "$script")" "unavailable "
 done
 
-echo "=== 5. A session finds its run however the project is spelled ==="
+echo "=== 6. A session finds its run however the project is spelled ==="
 project "run  x "; RUN=$(k run create --project="$P" --goal=x); RUN_P="$P"
 ln -s "$P" "$TEST_DIR/run-alias"
 n=0

@@ -29,7 +29,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 from interspect_gate import eligible_sql
-from project_root import ProjectRootError, default_db_path, resolve_project_root
+from project_root import ProjectRootError, default_db_path, project_path, resolve_project_root
 
 
 # ─── Repo-root / DB discovery (shared project_root rule) ─────────────────────

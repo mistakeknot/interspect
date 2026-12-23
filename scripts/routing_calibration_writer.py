@@ -257,6 +257,9 @@ def _snapshot_name(now_ns: int) -> str:
 def _archive_best_effort(calibration_path: Path, committed_bytes: bytes) -> None:
     try:
         history_dir = calibration_path.parent / "calibration-history"
+        if history_dir.is_symlink():
+            # It may be another project's history: add nothing, prune nothing.
+            return
         history_dir.mkdir(parents=True, exist_ok=True)
         candidate_ns = time.time_ns()
         for offset in range(1000):

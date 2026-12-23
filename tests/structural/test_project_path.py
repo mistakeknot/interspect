@@ -201,6 +201,28 @@ def test_stopped_pass_keeps_its_signals(tmp_path):
     assert [ev.invocation_id for ev in _common.pending_evidence(conn, "error")] == ["inv-2"]
 
 
+@pytest.mark.parametrize("unanswered", [0, 200])
+@pytest.mark.parametrize("linked", [".beads", ".beads/issues.jsonl", "hard"])
+def test_linked_beads_do_not_answer_for_the_project_that_links_to_them(tmp_path, unanswered, linked):
+    other, conn = _bead_project(tmp_path, unanswered)
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    if linked == ".beads":
+        (mine / linked).symlink_to(other / linked)
+    else:
+        (mine / ".beads").mkdir()
+        link = os.link if linked == "hard" else os.symlink
+        link(other / ".beads/issues.jsonl", mine / ".beads/issues.jsonl")
+    _invoke(conn, unanswered + 1, "2026-03-01T01:00:00Z", mine)
+    conn.commit()
+    for _ in range(2):
+        _collect_beads(conn, other, 200)
+    stored = [row[0] for row in conn.execute("SELECT invocation_id FROM skill_signals")]
+    # A hard link has no original, so neither name is trusted.
+    assert stored == ([] if linked == "hard" else [f"inv-{unanswered}"])
+    assert f"inv-{unanswered + 1}" in [ev.invocation_id for ev in _common.pending_evidence(conn, "bead_close")]
+
+
 def test_broken_bead_lines_do_not_hide_the_others(tmp_path):
     project, conn = _bead_project(tmp_path, 0)
     beads = project / ".beads/issues.jsonl"

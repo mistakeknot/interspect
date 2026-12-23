@@ -64,6 +64,7 @@ from _common import (  # noqa: E402
     collect_pending,
     log,
     pending_evidence,
+    project_path,
     resolve_db_and_root,
 )
 
@@ -135,13 +136,17 @@ def resolve_beads_path(project: str, repo_root: Path | None) -> Path | None:
 
     The evidence ``project`` is a repo path string, and only that project's beads
     can answer for the row. repo_root is used only when the row names no project.
-    Returns None, which leaves the row pending, when the file is missing or the
-    name is not an absolute path (it would depend on the current directory).
+    Returns None, which leaves the row pending, when the file is missing, when it
+    could belong to another project as well (see project_path), or when the name is
+    not an absolute path (it would depend on the current directory).
     """
     root = Path(os.path.expanduser(project)) if project else repo_root
     if root is None or not root.is_absolute():
         return None
-    path = root / ".beads" / "issues.jsonl"
+    try:
+        path = project_path(root, ".beads/issues.jsonl")
+    except ProjectRootError:
+        return None
     return path if path.is_file() else None
 
 
