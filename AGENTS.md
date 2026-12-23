@@ -94,7 +94,7 @@ runtime — demoting them would break the nudge.
 | `/interspect:interspect-revert` | Revert a routing override, an agent overlay, or a tool remediation | canary alert (SessionStart) |
 | `/interspect:interspect-approve` | Promote pending proposals to active routing overrides | pending-proposal summary |
 | `/interspect:interspect-propose` | Detect routing-eligible patterns and propose agent exclusions | `lib-interspect.sh` |
-| `/interspect:interspect-correction` | Record that an agent got something wrong | interflux `flux-engine` skill |
+| `/interspect:interspect-correction` | Record that an agent got something wrong | pollard `flux-engine` skill |
 | `/interspect:calibrate` | Compute agent scores and delegation stats; write routing + delegation calibration | `fd-eval-calibration-metrics` |
 
 ### User-invocable only (11) ⌨

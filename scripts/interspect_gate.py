@@ -70,7 +70,7 @@ def normalize_field(kind, value):
         pattern = r'[A-Za-z0-9][A-Za-z0-9._:@+-]{0,255}'
     elif kind == 'source':
         value = value.lower()
-        for prefix in ('interflux:review:', 'interflux:'):
+        for prefix in ('pollard:review:', 'pollard:', 'interflux:review:', 'interflux:'):
             if value.startswith(prefix):
                 value = value[len(prefix):]
                 break
