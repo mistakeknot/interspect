@@ -30,6 +30,7 @@ Rationale: ``started_at`` marks entry into in_progress; the most-recently-
 started not-yet-closed bead is the best single guess for "what was being worked
 on". We deliberately SKIP rather than guess when:
 
+  - the project the skill ran in is not known (pending; see own_sessions),
   - no ``.beads/issues.jsonl`` is found for the project (pending),
   - no bead has ``started_at <= invocation_ts`` (nothing was active; pending),
   - two or more candidate beads share the same latest ``started_at`` within a
@@ -62,6 +63,7 @@ from _common import (  # noqa: E402
     ProjectRootError,
     SkillEvidence,
     collect_pending,
+    default_db_path,
     log,
     pending_evidence,
     project_path,
@@ -131,17 +133,41 @@ def load_beads(beads_path: Path) -> list[Bead]:
 # ─── .beads path resolution ──────────────────────────────────────────────────
 
 
-def resolve_beads_path(project: str, repo_root: Path | None) -> Path | None:
+def own_sessions(conn: sqlite3.Connection, repo_root: Path | None) -> set[str]:
+    """Sessions known to have started in repo_root.
+
+    The audit log is shared by all projects and names none, so its rows say only
+    which session they came from. Session start records each session in the
+    selected project's own database, so a session found there belongs to it. A
+    database kept elsewhere can hold several projects' sessions under equal folder
+    names, so it proves nothing, and neither does any database while
+    INTERSPECT_PRIVATE_DB is set.
+    """
+    if repo_root is None or "INTERSPECT_PRIVATE_DB" in os.environ:
+        return set()
+    try:
+        own_db = default_db_path(repo_root)
+        opened = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+        if not opened or not os.path.samefile(opened, own_db):
+            return set()
+    except (ProjectRootError, OSError):
+        return set()
+    rows = conn.execute(
+        "SELECT session_id FROM sessions WHERE project = ? AND session_id <> ''", (repo_root.name,)
+    )
+    return {row[0] for row in rows}
+
+
+def resolve_beads_path(project: str) -> Path | None:
     """Find a project's .beads/issues.jsonl.
 
-    The evidence ``project`` is a repo path string, and only that project's beads
-    can answer for the row. repo_root is used only when the row names no project.
-    Returns None, which leaves the row pending, when the file is missing, when it
+    ``project`` is a repo path string, and only that project's beads can answer
+    for the row. Returns None, which leaves the row pending, when the file is missing, when it
     could belong to another project as well (see project_path), or when the name is
-    not an absolute path (it would depend on the current directory).
+    empty or not an absolute path (it would depend on the current directory).
     """
-    root = Path(os.path.expanduser(project)) if project else repo_root
-    if root is None or not root.is_absolute():
+    root = Path(os.path.expanduser(project))
+    if not root.is_absolute():
         return None
     try:
         path = project_path(root, ".beads/issues.jsonl")
@@ -234,9 +260,11 @@ def collect(
 
     # Cache parsed beads per resolved file (many invocations share a project).
     beads_cache: dict[str, list[Bead]] = {}
+    own = own_sessions(conn, repo_root)
 
     def find_answer(ev: SkillEvidence) -> Answer | str:
-        beads_path = resolve_beads_path(ev.project, repo_root)
+        project = ev.project or (str(repo_root) if ev.session_id in own else "")
+        beads_path = resolve_beads_path(project)
         if beads_path is None:
             return "skipped_no_beads"
         key = str(beads_path)

@@ -223,6 +223,74 @@ def test_linked_beads_do_not_answer_for_the_project_that_links_to_them(tmp_path,
     assert f"inv-{unanswered + 1}" in [ev.invocation_id for ev in _common.pending_evidence(conn, "bead_close")]
 
 
+def _audit_projects(tmp_path, monkeypatch, *, shared, unanswered):
+    """Projects x/same and y/same. Only y has beads. Each starts one session, and the
+    common audit log holds one skill call from each, which names no project."""
+    monkeypatch.delenv("INTERSPECT_PRIVATE_DB", raising=False)
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    calls = [("2026-01-01T00:00:00Z", f"old-{n}", "unknown") for n in range(unanswered)]
+    calls += [("2026-03-01T01:00:00Z", f"from-{key}", f"session-{key}") for key in "xy"]
+    (home / ".claude/audit.log").write_text("".join(
+        json.dumps({"ts": ts, "tool": "Skill", "name": name, "session_id": session, "exit_code": 0}) + "\n"
+        for ts, name, session in calls))
+    if shared:
+        (tmp_path / "private").mkdir(mode=0o700)
+        monkeypatch.setenv("INTERSPECT_PRIVATE_DB", str(tmp_path / "private/interspect.db"))
+    roots = {key: tmp_path / key / "same" for key in "xy"}
+    for key, root in roots.items():
+        root.mkdir(parents=True)
+        env = _env(tmp_path, root) | {"HOME": str(home)}
+        if shared:
+            env["INTERSPECT_PRIVATE_DB"] = os.environ["INTERSPECT_PRIVATE_DB"]
+        db = tmp_path / "private/interspect.db" if shared else root / DB
+        for command in (
+            ["bash", "-c", 'source "$0/hooks/lib-interspect.sh"; _interspect_ensure_db; '
+             'name=$(_interspect_project_name); sqlite3 "$_INTERSPECT_DB" "INSERT OR IGNORE INTO sessions '
+             "(session_id, start_ts, project) VALUES ('$1', '2026-03-01T00:30:00Z', '$name')\"",
+             str(ROOT), f"session-{key}"],
+            [sys.executable, str(ROOT / "scripts/ingest-skill-audit.py"), "--db", str(db)],
+        ):
+            subprocess.run(command, cwd=root, env=env, check=True, capture_output=True)
+    (roots["y"] / ".beads").mkdir()
+    (roots["y"] / ".beads/issues.jsonl").write_text(json.dumps({
+        "id": "y-only", "status": "closed", "started_at": "2026-03-01T00:00:00Z",
+        "updated_at": "2026-03-01T03:00:00Z", "closed_at": "2026-03-01T03:00:00Z"}) + "\n")
+    return roots
+
+
+def _answered(conn):
+    return [row[0] for row in conn.execute(
+        "SELECT e.source FROM skill_signals s JOIN evidence e ON e.source_event_id = s.invocation_id"
+        " WHERE s.signal_kind = 'bead_close'")]
+
+
+@pytest.mark.parametrize("unanswered", [0, 200])
+def test_audit_row_is_answered_only_by_the_project_of_its_session(tmp_path, monkeypatch, unanswered):
+    roots = _audit_projects(tmp_path, monkeypatch, shared=False, unanswered=unanswered)
+    for key, expected in (("y", ["from-y"]), ("x", [])):
+        conn = sqlite3.connect(roots[key] / DB)
+        assert conn.execute("SELECT count(*) FROM evidence WHERE project = ''").fetchone()[0] == unanswered + 2
+        for _ in range(2):
+            _collect_beads(conn, roots[key], 200)
+        assert _answered(conn) == expected
+        # Another project's root proves nothing about this database's sessions.
+        _collect_beads(conn, roots["y" if key == "x" else "x"], 200)
+        _collect_beads(conn, None, 200)
+        assert _answered(conn) == expected
+
+
+@pytest.mark.parametrize("unanswered", [0, 200])
+def test_audit_rows_in_a_shared_database_stay_pending(tmp_path, monkeypatch, unanswered):
+    roots = _audit_projects(tmp_path, monkeypatch, shared=True, unanswered=unanswered)
+    conn = sqlite3.connect(tmp_path / "private/interspect.db")
+    assert conn.execute("SELECT count(*) FROM sessions").fetchone()[0] == 2
+    for root in (*roots.values(), *roots.values()):
+        _collect_beads(conn, root, 200)
+    assert _answered(conn) == []
+    assert len(_common.pending_evidence(conn, "bead_close")) == unanswered + 2
+
+
 def test_broken_bead_lines_do_not_hide_the_others(tmp_path):
     project, conn = _bead_project(tmp_path, 0)
     beads = project / ".beads/issues.jsonl"
