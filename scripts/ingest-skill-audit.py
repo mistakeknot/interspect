@@ -475,10 +475,10 @@ def main() -> int:
     else:
         try:
             repo_root = resolve_project_root(args.repo_root)
+            db_path = default_db_path(repo_root)
         except ProjectRootError as exc:
             print(f"ingest-skill-audit: {exc}", file=sys.stderr)
             return 1
-        db_path = default_db_path(repo_root)
 
     if not db_path.exists():
         print(

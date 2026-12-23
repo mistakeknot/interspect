@@ -61,14 +61,11 @@ TOTAL_EVIDENCE=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;")
 OVERRIDE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'override';")
 DISPATCH_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'agent_dispatch';")
 
-# Signed-receipt count (moat play). Receipts live in the
-# intercore DB (not the interspect DB); guard for absence — the feature is
-# opt-in (INTERSPECT_SIGNED_RECEIPTS=1) so the action_receipts table may not
-# exist. Verify integrity with `ic receipt verify --since=30d`.
-SIGNED_RECEIPTS="0"
-if _interspect_kernel_ready 2>/dev/null && ROOT=$(_interspect_project_root 2>/dev/null); then
-    SIGNED_RECEIPTS=$(sqlite3 "${ROOT}/.clavain/intercore.db" "SELECT COUNT(*) FROM action_receipts WHERE agent_id LIKE 'sylveste://agent/interspect%';" 2>/dev/null || echo "0")
-fi
+# Signed-receipt count (moat play). Receipts live in the intercore DB (not the
+# interspect DB). This prints a number, or "unavailable" and the reason: show it as
+# printed, never as 0. The feature is opt-in (INTERSPECT_SIGNED_RECEIPTS=1). Verify
+# integrity with `ic receipt verify --since=30d`.
+SIGNED_RECEIPTS=$(_interspect_receipt_count)
 
 # The session hook is silent, so say here when it reads no kernel evidence and why.
 _interspect_kernel_report
@@ -84,7 +81,7 @@ REVIEW_CANARIES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary WHERE status = 'nee
 
 # Get canary summary using shared function
 CANARY_SUMMARY=$(_interspect_get_canary_summary 2>/dev/null || echo "[]")
-CANARY_COUNT=$(echo "$CANARY_SUMMARY" | jq 'length' 2>/dev/null || echo "0")
+CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "unavailable")
 
 # Evaluate completed canaries on-demand
 _interspect_check_canaries >/dev/null 2>&1 || true
@@ -212,8 +209,8 @@ fi
 DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
 
 OVERLAY_DIR=""
-if ROOT=$(_interspect_project_root 2>/dev/null); then
-    OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays"
+if _interspect_project_root >/dev/null 2>&1; then
+    OVERLAY_DIR=$(_interspect_project_path ".clavain/interspect/overlays") || OVERLAY_DIR=""
 fi
 TOTAL_ACTIVE=0
 AGENT_COUNT=0
@@ -225,7 +222,8 @@ if [[ -n "$OVERLAY_DIR" && -d "$OVERLAY_DIR" ]]; then
         active_count=0
         total_count=0
         token_est=0
-        for overlay in "$agent_dir"*.md; do
+        overlays=$(_interspect_project_files ".clavain/interspect/overlays/${agent}" .md) || continue
+        while IFS= read -r overlay; do
             [[ -f "$overlay" ]] || continue
             total_count=$((total_count + 1))
             if _interspect_overlay_is_active "$overlay"; then
@@ -234,7 +232,7 @@ if [[ -n "$OVERLAY_DIR" && -d "$OVERLAY_DIR" ]]; then
                 tokens=$(_interspect_count_overlay_tokens "$body")
                 token_est=$((token_est + tokens))
             fi
-        done
+        done <<< "$overlays"
         if [[ $total_count -gt 0 ]]; then
             AGENT_COUNT=$((AGENT_COUNT + 1))
             TOTAL_ACTIVE=$((TOTAL_ACTIVE + active_count))

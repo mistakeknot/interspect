@@ -41,7 +41,14 @@ from pathlib import Path
 # Also support the existing file-based module loader used by snapshot consumers.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from interspect_gate import eligible_sql, skill_signal_eligible_sql
-from project_root import ProjectRootError, resolve_project_root
+from project_root import (
+    ProjectRootError,
+    default_db_path,
+    project_path,
+    resolve_project_root,
+)
+
+TREND_FILE = "consensus-trend.jsonl"
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -246,7 +253,7 @@ def compute_consensus_trend_point(
 
 def append_consensus_trend(calibration_dir: Path, point: dict) -> Path:
     """Append one consensus-trend point as a JSON line. Creates the file if missing."""
-    trend_path = calibration_dir / "consensus-trend.jsonl"
+    trend_path = calibration_dir / TREND_FILE
     with trend_path.open("a") as f:
         f.write(json.dumps(point, sort_keys=True) + "\n")
     return trend_path
@@ -399,16 +406,22 @@ def main() -> int:
 
     try:
         repo_root = resolve_project_root(args.repo_root)
+        now = datetime.now(timezone.utc)
+        state = ".clavain/interspect"
+        calibration_dir = project_path(repo_root, state)
+        current_path = project_path(repo_root, f"{state}/routing-calibration.json")
+        history_dir = project_path(repo_root, f"{state}/calibration-history")
+        project_path(repo_root, f"{state}/{TREND_FILE}")
+        db_path = default_db_path(repo_root)
+        report_path = project_path(
+            repo_root, f"docs/research/interspect-audit/{quarter_label(now)}-calibration-audit.md"
+        )
+        snapshot_path = find_oldest_snapshot(history_dir, args.window_days)
+        if snapshot_path is not None:
+            project_path(repo_root, f"{state}/calibration-history/{snapshot_path.name}")
     except ProjectRootError as exc:
         print(f"calibrate-audit: {exc}", file=sys.stderr)
         return 1
-    calibration_dir = repo_root / ".clavain" / "interspect"
-    current_path = calibration_dir / "routing-calibration.json"
-    history_dir = calibration_dir / "calibration-history"
-    db_path = calibration_dir / "interspect.db"
-    report_dir = repo_root / "docs" / "research" / "interspect-audit"
-
-    now = datetime.now(timezone.utc)
 
     # Consensus-trend point (Phase-1): computed independent of
     # whether routing-calibration.json exists yet, since the metrics are
@@ -419,8 +432,7 @@ def main() -> int:
         print(json.dumps(trend_point, indent=2, sort_keys=True))
         return 0
 
-    report_dir.mkdir(parents=True, exist_ok=True)
-    report_path = report_dir / f"{quarter_label(now)}-calibration-audit.md"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
 
     trend_path: Path | None = None
     if trend_point is not None:
@@ -435,7 +447,6 @@ def main() -> int:
         )
         return 1
 
-    snapshot_path = find_oldest_snapshot(history_dir, args.window_days)
     snapshot = load_calibration(snapshot_path) if snapshot_path else None
 
     drift_findings: list[dict] = []

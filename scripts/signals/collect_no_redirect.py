@@ -34,11 +34,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
+    Answer,
     ProjectRootError,
+    SkillEvidence,
+    collect_pending,
     log,
     pending_evidence,
     resolve_db_and_root,
-    write_signal,
 )
 
 SIGNAL_KIND = "no_redirect"
@@ -65,14 +67,14 @@ REDIRECT_PATTERNS = [
 # ─── Transcript location ─────────────────────────────────────────────────────
 
 
-def find_transcript(session_id: str, projects_dir: Path) -> Path | None:
-    """Find ``<projects_dir>/*/<session_id>.jsonl``. First match wins."""
-    if not session_id or not projects_dir.is_dir():
-        return None
-    for match in projects_dir.glob(f"*/{session_id}.jsonl"):
-        if match.is_file():
-            return match
-    return None
+def index_transcripts(projects_dir: Path) -> dict[str, Path]:
+    """Map session id → ``<projects_dir>/*/<session_id>.jsonl``. First match wins."""
+    found: dict[str, Path] = {}
+    if projects_dir.is_dir():
+        for match in projects_dir.glob("*/*.jsonl"):
+            if match.name != ".jsonl" and match.is_file():
+                found.setdefault(match.name.removesuffix(".jsonl"), match)
+    return found
 
 
 # ─── Transcript text extraction ──────────────────────────────────────────────
@@ -139,7 +141,9 @@ def score_followup(
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(obj, dict):
                 continue
 
             if primary is not None or fallback is not None:
@@ -158,12 +162,15 @@ def score_followup(
                             break
 
             if primary is None and obj.get("type") == "assistant":
-                for block in (obj.get("message") or {}).get("content") or []:
+                message = obj.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                for block in content if isinstance(content, list) else []:
                     if (
                         isinstance(block, dict)
                         and block.get("type") == "tool_use"
                         and block.get("name") == "Skill"
-                        and (block.get("input") or {}).get("skill") == skill_name
+                        and isinstance(block.get("input"), dict)
+                        and block["input"].get("skill") == skill_name
                     ):
                         primary = []
                         break
@@ -206,28 +213,25 @@ def collect(
         "skipped_no_transcript": 0,
         "skipped_no_anchor": 0,
         "skipped_dup": 0,
+        "skipped_error": 0,
     }
-    pending = pending_evidence(conn, SIGNAL_KIND, limit)
+    pending = pending_evidence(conn, SIGNAL_KIND)
     stats["pending"] = len(pending)
 
-    for ev in pending:
-        transcript = find_transcript(ev.session_id, projects_dir)
+    transcripts = index_transcripts(projects_dir) if pending else {}
+
+    def find_answer(ev: SkillEvidence) -> Answer | str:
+        transcript = transcripts.get(ev.session_id)
         if transcript is None:
-            stats["skipped_no_transcript"] += 1
-            continue
+            return "skipped_no_transcript"
         value = score_followup(transcript, ev.skill_name, ev.ts, max_turns)
         if value is None:
-            stats["skipped_no_anchor"] += 1
-            continue
-        raw = round(1.0 - value, 6)  # raw_value = redirect fraction
-        if dry_run:
-            stats["written"] += 1
-            continue
-        if write_signal(conn, ev, SIGNAL_KIND, value, raw_value=raw):
-            stats["written"] += 1
-        else:
-            stats["skipped_dup"] += 1
+            return "skipped_no_anchor"
+        return Answer(value, round(1.0 - value, 6))  # raw = redirect fraction
 
+    collect_pending(
+        conn, SIGNAL_KIND, pending, find_answer, stats, dry_run=dry_run, limit=limit
+    )
     return stats
 
 
@@ -235,7 +239,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
+    ap.add_argument("--limit", type=int, default=None, help="Max signals to write")
     ap.add_argument("--repo-root", default=None)
     ap.add_argument(
         "--projects-dir",
@@ -273,7 +277,8 @@ def main() -> int:
     log(
         f"collect_no_redirect: pending={stats['pending']} written={stats['written']} "
         f"skipped_no_transcript={stats['skipped_no_transcript']} "
-        f"skipped_no_anchor={stats['skipped_no_anchor']}"
+        f"skipped_no_anchor={stats['skipped_no_anchor']} "
+        f"skipped_error={stats['skipped_error']}"
         + ("  (dry-run)" if args.dry_run else "")
     )
     return 0

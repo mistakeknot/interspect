@@ -21,6 +21,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
@@ -74,7 +75,7 @@ class SkillEvidence(NamedTuple):
 
 
 def pending_evidence(
-    conn: sqlite3.Connection, signal_kind: str, limit: int | None = None
+    conn: sqlite3.Connection, signal_kind: str
 ) -> list[SkillEvidence]:
     """Return skill evidence rows lacking a ``signal_kind`` signal.
 
@@ -82,6 +83,9 @@ def pending_evidence(
     ``source_event_id`` populated) and no ``skill_signals`` row exists for that
     ``(invocation_id, signal_kind)`` pair. ``evidence.source`` holds the skill
     name; ``evidence.source_event_id`` holds the invocation_id.
+
+    All of them, oldest first: a limit here would let rows that never get an
+    answer hide the later ones. ``collect_pending`` applies the limit.
     """
     sql = (
         "SELECT e.source_event_id, e.session_id, e.source, e.ts, e.project "
@@ -95,13 +99,9 @@ def pending_evidence(
         "    WHERE s.invocation_id = e.source_event_id "
         "      AND s.signal_kind = ?"
         "  ) "
-        "ORDER BY e.ts ASC"
+        "ORDER BY e.ts ASC, e.id ASC"
     )
-    params: tuple = (signal_kind,)
-    if limit is not None:
-        sql += " LIMIT ?"
-        params = (signal_kind, limit)
-    rows = conn.execute(sql, params).fetchall()
+    rows = conn.execute(sql, (signal_kind,)).fetchall()
     return [
         SkillEvidence(
             invocation_id=r[0],
@@ -148,6 +148,54 @@ def write_signal(
         ),
     )
     return bool(cur.rowcount and cur.rowcount > 0)
+
+
+class Answer(NamedTuple):
+    """The signal found for one invocation."""
+
+    value: float
+    raw: float | None = None
+    metadata: str | None = None
+
+
+def collect_pending(
+    conn: sqlite3.Connection,
+    signal_kind: str,
+    pending: list[SkillEvidence],
+    find_answer: Callable[[SkillEvidence], Answer | str],
+    stats: dict[str, int],
+    *,
+    dry_run: bool,
+    limit: int | None,
+    duplicate: str = "skipped_dup",
+) -> None:
+    """Write the signal of each pending row that has an answer now.
+
+    ``find_answer`` returns an ``Answer``, or the name of the ``stats`` counter
+    that says why there is none. Such a row stays pending and does not count
+    towards ``limit``, which bounds the signals written. A row whose data cannot
+    be read counts as ``skipped_error`` and does not stop the rows after it. Each
+    signal is saved at once, so a pass that is killed keeps what it found.
+    """
+    for ev in pending:
+        if limit is not None and 0 <= limit <= stats["written"]:
+            break
+        try:
+            answer = find_answer(ev)
+        except (ArithmeticError, AttributeError, LookupError, OSError,
+                RecursionError, TypeError, ValueError):
+            answer = "skipped_error"
+        if isinstance(answer, str):
+            stats[answer] += 1
+        elif dry_run:
+            stats["written"] += 1
+        elif write_signal(
+            conn, ev, signal_kind, answer.value, raw_value=answer.raw, metadata=answer.metadata
+        ):
+            conn.commit()
+            stats["written"] += 1
+        else:
+            stats[duplicate] += 1
 
 
 # ─── Shared logging ──────────────────────────────────────────────────────────

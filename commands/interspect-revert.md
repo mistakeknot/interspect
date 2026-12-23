@@ -67,15 +67,15 @@ if [[ -f "$FULLPATH" ]] && jq -e --arg agent "$AGENT" '.overrides[] | select(.ag
 fi
 
 # Check active overlays (using shared parser — F4)
-OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays/${AGENT}"
-if [[ -d "$OVERLAY_DIR" ]]; then
-    for overlay_file in "$OVERLAY_DIR"/*.md; do
+OVERLAY_FILES=$(_interspect_project_files ".clavain/interspect/overlays/${AGENT}" .md) || exit 1
+if [[ -n "$OVERLAY_FILES" ]]; then
+    while IFS= read -r overlay_file; do
         [[ -f "$overlay_file" ]] || continue
         if _interspect_overlay_is_active "$overlay_file"; then
             HAS_OVERLAYS=true
             break
         fi
-    done
+    done <<< "$OVERLAY_FILES"
 fi
 ```
 
@@ -179,10 +179,10 @@ ROOT=$(_interspect_project_root) || {
     echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
     exit 1
 }
-OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays/${AGENT}"
+OVERLAY_FILES=$(_interspect_project_files ".clavain/interspect/overlays/${AGENT}" .md) || exit 1
 ACTIVE_OVERLAYS=()
-if [[ -d "$OVERLAY_DIR" ]]; then
-    for overlay_file in "$OVERLAY_DIR"/*.md; do
+if [[ -n "$OVERLAY_FILES" ]]; then
+    while IFS= read -r overlay_file; do
         [[ -f "$overlay_file" ]] || continue
         if _interspect_overlay_is_active "$overlay_file"; then
             overlay_id=$(basename "$overlay_file" .md)
@@ -190,7 +190,7 @@ if [[ -d "$OVERLAY_DIR" ]]; then
             preview=$(echo "$body" | head -c 120)
             ACTIVE_OVERLAYS+=("$overlay_id|$preview")
         fi
-    done
+    done <<< "$OVERLAY_FILES"
 fi
 ```
 
@@ -248,15 +248,15 @@ ROOT=$(_interspect_project_root) || {
     echo "Error: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
     exit 1
 }
-TR_DIR="${ROOT}/.clavain/interspect/tool-remediations/${TOOL_SOURCE}"
+TR_FILES=$(_interspect_project_files ".clavain/interspect/tool-remediations/${TOOL_SOURCE}" .md) || exit 1
 
-if [[ ! -d "$TR_DIR" ]]; then
+if [[ -z "$TR_FILES" ]]; then
     echo "No tool remediations found for ${TOOL_SOURCE}."
     exit 0
 fi
 
 ACTIVE_REMEDIATIONS=()
-for remediation_file in "$TR_DIR"/*.md; do
+while IFS= read -r remediation_file; do
     [[ -f "$remediation_file" ]] || continue
     if _interspect_overlay_is_active "$remediation_file"; then
         overlay_id=$(basename "$remediation_file" .md)
@@ -264,7 +264,7 @@ for remediation_file in "$TR_DIR"/*.md; do
         preview=$(echo "$body" | head -c 120)
         ACTIVE_REMEDIATIONS+=("$overlay_id|$preview")
     fi
-done
+done <<< "$TR_FILES"
 
 if [[ ${#ACTIVE_REMEDIATIONS[@]} -eq 0 ]]; then
     echo "No active tool remediations for ${TOOL_SOURCE}."

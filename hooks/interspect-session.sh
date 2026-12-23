@@ -43,8 +43,8 @@ sqlite3 "$_INTERSPECT_DB" \
 
 # Resolve active ic run for this project (fail-open)
 RUN_ID=""
-if _interspect_kernel_ready 2>/dev/null && PROJECT_ROOT=$(_interspect_project_root); then
-    RUN_ID=$(_interspect_ic run current --project="$PROJECT_ROOT" 2>/dev/null) || RUN_ID=""
+if _interspect_kernel_ready 2>/dev/null; then
+    RUN_ID=$(_interspect_run_id)
 fi
 
 # Store run_id if available (UPDATE is harmless if empty)
@@ -114,10 +114,8 @@ SESSION_SOURCE=$(_interspect_classify_session_source "$BEAD_ID" 2>/dev/null) || 
 _interspect_update_session_source "$SESSION_ID" "$SESSION_SOURCE" 2>/dev/null || true
 
 # Sweep unrecorded verdicts from previous quality-gates runs
-# Use absolute path — hook CWD may be plugin install dir, not project root
-if _SWEEP_ROOT=$(_interspect_project_root); then
-    _interspect_sweep_verdicts "${_SWEEP_ROOT}/.clavain/verdicts" "$SESSION_ID" 2>/dev/null || true
-fi
+# An empty folder means the selected project's own.
+_interspect_sweep_verdicts "" "$SESSION_ID" 2>/dev/null || true
 
 # Check for canary alerts — evaluate completed canaries first
 _interspect_check_canaries >/dev/null 2>&1 || true
@@ -126,8 +124,9 @@ _interspect_check_canaries >/dev/null 2>&1 || true
 SUMMARY_PARTS=()
 
 # Active routing overrides
-if ROOT=$(_interspect_project_root); then
-    OVERRIDES_FILE="${ROOT}/${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+OVERRIDES_REL="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+if ROOT=$(_interspect_project_root) && _interspect_validate_overrides_path "$OVERRIDES_REL" 2>/dev/null; then
+    OVERRIDES_FILE="${ROOT}/${OVERRIDES_REL}"
     if [[ -f "$OVERRIDES_FILE" ]]; then
         OVERRIDE_COUNT=$(jq '[.overrides[] | select(.action == "exclude")] | length' "$OVERRIDES_FILE" 2>/dev/null || echo "0")
         PROPOSE_COUNT=$(jq '[.overrides[] | select(.action == "propose")] | length' "$OVERRIDES_FILE" 2>/dev/null || echo "0")
@@ -157,8 +156,7 @@ if (( ALERT_COUNT > 0 )); then
 fi
 
 # Inject active overlays into session context (fail-open)
-if ROOT=$(_interspect_project_root); then
-    OVERLAY_DIR="${ROOT}/.clavain/interspect/overlays"
+if OVERLAY_DIR=$(_interspect_project_path ".clavain/interspect/overlays" 2>/dev/null); then
     if [[ -d "$OVERLAY_DIR" ]]; then
         OVERLAY_TOKENS=0
         MAX_OVERLAY_TOKENS=2000

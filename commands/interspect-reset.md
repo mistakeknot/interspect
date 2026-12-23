@@ -33,13 +33,13 @@ Default scope is `all` if no argument provided. Valid scopes: `all`, `evidence`,
 
 ## Pre-Reset Summary
 
-Before doing anything, show what will be affected:
+Before doing anything, show what will be affected. Report a count of `unavailable` as it is, never as 0:
 
 ```bash
-EVIDENCE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;" 2>/dev/null || echo "0")
-CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "0")
-MOD_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM modifications WHERE status = 'applied';" 2>/dev/null || echo "0")
-SESSION_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;" 2>/dev/null || echo "0")
+EVIDENCE_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence;" 2>/dev/null || echo "unavailable")
+CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "unavailable")
+MOD_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM modifications WHERE status = 'applied';" 2>/dev/null || echo "unavailable")
+SESSION_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;" 2>/dev/null || echo "unavailable")
 ```
 
 Present:

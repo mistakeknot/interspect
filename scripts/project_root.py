@@ -15,6 +15,7 @@ and whitespace-only paths.
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -176,5 +177,51 @@ def resolve_project_root(
     return validate_project_root(git_root)
 
 
+def project_path(project_root: str | os.PathLike[str], rel: str) -> Path:
+    """Return the full path of project file or folder ``rel``.
+
+    Matches _interspect_project_path in hooks/lib-interspect.sh. Every project
+    file that is read or written by default is resolved here. Raises
+    ProjectRootError when the path could belong to another project as well: when
+    any part below the root is a symbolic link, or when the file has more than
+    one hard link. What does not exist yet is fine. The root itself may be an
+    alias.
+    """
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts) or "\n" in rel or "\0" in rel:
+        raise ProjectRootError(f"refused {rel!r}: it does not name a file inside the project")
+    at = Path(project_root)
+    problem = None
+    for index, part in enumerate(parts):
+        at = at / part
+        try:
+            info = os.lstat(at)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            problem = "cannot be read"
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                problem = "is a symbolic link"
+            elif stat.S_ISDIR(info.st_mode):
+                continue
+            elif index < len(parts) - 1:
+                problem = "is not a folder"
+            elif not stat.S_ISREG(info.st_mode):
+                problem = "is not a regular file"
+            elif info.st_nlink > 1:
+                problem = "has more than one hard link"
+        if problem:
+            raise ProjectRootError(f"refused {rel} in the selected project: {part} {problem}")
+    return at
+
+
+def project_db(project_root: str | os.PathLike[str], rel: str) -> Path:
+    """Like project_path, for an SQLite database and the files kept beside it."""
+    for suffix in ("-wal", "-shm", "-journal", ".collect.lock", ".tokens-cache.json"):
+        project_path(project_root, rel + suffix)
+    return project_path(project_root, rel)
+
+
 def default_db_path(project_root: Path) -> Path:
-    return project_root / ".clavain" / "interspect" / "interspect.db"
+    return project_db(project_root, ".clavain/interspect/interspect.db")

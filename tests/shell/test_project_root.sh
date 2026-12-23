@@ -877,7 +877,13 @@ if (( HAVE_IC )); then
     for project in "$KL" "$KM"; do
         session_hook "$project" "$project" k-link
         assert_eq "no cursor is set through ${project##*/}" "$(cursors "$DB_")" ""
-        assert_eq "no event is read through ${project##*/}" "$(evidence "$project" "context LIKE '%$RUN_DB%' OR context LIKE '%find-db%'")" "0"
+        if [[ "$project" == "$KM" ]]; then
+            # The whole folder is linked: no evidence database may be made in it.
+            got=$(find "$DB_/.clavain/" -name interspect | wc -l)
+        else
+            got=$(evidence "$project" "context LIKE '%$RUN_DB%' OR context LIKE '%find-db%'")
+        fi
+        assert_eq "no event is read through ${project##*/}" "$got" "0"
         [[ "$(status_err "$project")" == *"kernel evidence skipped"*"symbolic link"* ]]
         assert_ok "interspect-status says the kernel is linked (${project##*/})" "$?"
     done
@@ -894,7 +900,7 @@ if (( HAVE_IC )); then
     fi
     [[ "$(status_err "$KA" "$FOREIGN")" == *"receipts=0"* ]]
     assert_ok "receipts from another kernel are not counted" "$?"
-    [[ "$(status_err "$KL" "$FOREIGN")" == *"receipts=0"* ]]
+    [[ "$(status_err "$KL" "$FOREIGN")" == *"receipts=unavailable ("*"symbolic link"* ]]
     assert_ok "receipts are not counted through a linked kernel" "$?"
 
     [[ "$(status_err "$KA")" != *"paused"* ]]

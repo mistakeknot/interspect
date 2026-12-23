@@ -125,7 +125,7 @@ if ! declare -F _interspect_ic >/dev/null 2>&1; then
     [[ -n "$INTERSPECT_LIB" && -f "$INTERSPECT_LIB" ]] && source "$INTERSPECT_LIB"
 fi
 if declare -F _interspect_ic >/dev/null 2>&1 && _interspect_kernel_ready && PROJECT_ROOT=$(_interspect_project_root); then
-    RUN_ID=$(_interspect_ic run current --project="$PROJECT_ROOT" 2>/dev/null) || RUN_ID=""
+    RUN_ID=$(_interspect_run_id)
     _interspect_ic interspect record \
         --agent="$AGENT_NAME" \
         --type="correction" \

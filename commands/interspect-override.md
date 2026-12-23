@@ -173,8 +173,7 @@ if ! declare -F _interspect_project_root >/dev/null 2>&1; then
 fi
 
 DETECTED_DOMAINS=()
-if ROOT=$(_interspect_project_root 2>/dev/null); then
-    DOMAIN_CACHE="${ROOT}/.clavain/flux-drive/domain-cache.json"
+if DOMAIN_CACHE=$(_interspect_project_path ".clavain/flux-drive/domain-cache.json"); then
     if [[ -f "$DOMAIN_CACHE" ]]; then
         while IFS= read -r d; do
             DETECTED_DOMAINS+=("$d")

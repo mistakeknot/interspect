@@ -47,7 +47,12 @@ from uuid import uuid4
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from project_root import ProjectRootError, default_db_path, resolve_project_root
+from project_root import (
+    ProjectRootError,
+    default_db_path,
+    project_path,
+    resolve_project_root,
+)
 
 KINDS = ("memory", "prompt", "skill", "subagent")
 SCOPES = ("local", "global")
@@ -131,8 +136,23 @@ def make_id(kind: str, name: str, ts: str) -> str:
 def target_path(scope: str, kind: str, name: str, session_id: str | None) -> Path:
     if scope == "global":
         return GLOBAL_MEMORY_DIR / f"{name}.md"
-    base = db_path().parent / "harness" / "local" / (session_id or "unknown")
-    return base / f"{kind}__{name}.md"
+    rel = f"harness/local/{session_id or 'unknown'}/{kind}__{name}.md"
+    if os.environ.get("INTERSPECT_DB"):
+        return db_path().parent / rel
+    return project_path(resolve_project_root(), f".clavain/interspect/{rel}")
+
+
+def recorded_path(row: sqlite3.Row) -> Path:
+    """The file a recorded write changed.
+
+    A default local file is found again beside this database, with the same
+    checks as when it was written. Any other path was named by the caller.
+    """
+    path = Path(row["path"])
+    default = f"/harness/local/{row['session_id'] or 'unknown'}/{row['kind']}__{row['name']}.md"
+    if row["scope"] == "local" and row["path"].endswith(default):
+        return target_path("local", row["kind"], row["name"], row["session_id"])
+    return path
 
 
 def record_evidence_row(conn: sqlite3.Connection, row: dict) -> None:
@@ -268,7 +288,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         print(f"already rolled back: {args.id}", file=sys.stderr)
         return 1
 
-    path = Path(row["path"])
+    path = recorded_path(row)
     if row["prior_existed"]:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(row["prior_content"] or "")

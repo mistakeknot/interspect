@@ -136,7 +136,7 @@ echo ""
 ROOT=$(_interspect_project_root 2>/dev/null) || ROOT=""
 CALIB_FILE=""
 if CALIB_DB=$(_interspect_db_path 2>/dev/null); then
-    CALIB_FILE="$(dirname "$CALIB_DB")/delegation-calibration.json"
+    CALIB_FILE=$(_interspect_project_path delegation-calibration.json "$(dirname "$CALIB_DB")") || CALIB_FILE=""
 fi
 
 if [[ -n "$CALIB_FILE" && -f "$CALIB_FILE" ]]; then
@@ -191,8 +191,8 @@ if ! declare -F _interspect_project_root >/dev/null 2>&1; then
 fi
 
 PE=""
-if ROOT=$(_interspect_project_root 2>/dev/null); then
-    PE="${ROOT}/.clavain/interspect/plan-execution-calibration.json"
+if _interspect_project_root >/dev/null 2>&1; then
+    PE=$(_interspect_project_path ".clavain/interspect/plan-execution-calibration.json") || PE=""
 fi
 if [[ -n "$PE" && -f "$PE" ]]; then
   jq -r '"Overall: " + (.overall_pass_rate|tostring) + " (n=" + (.total|tostring) + ", min_n=" + (.min_n|tostring) + ")"' "$PE"

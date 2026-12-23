@@ -34,6 +34,7 @@
 [[ -n "${_LIB_INTERSPECT_LOADED:-}" ]] && return 0
 _LIB_INTERSPECT_LOADED=1
 _INTERSPECT_GATE_MODULE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../scripts" && pwd)/interspect_gate.py"
+_INTERSPECT_INTAKE_MODULE="${_INTERSPECT_GATE_MODULE%/*}/interspect_intake.py"
 
 # Low-confidence gate sentinel (Option A): quarantine_until
 # value used for evidence flagged context.low_confidence=true, so it never
@@ -102,7 +103,75 @@ PRIVATE_DB
     fi
 
     [[ "${INTERSPECT_DEBUG:-}" == "1" ]] && echo "[interspect-debug] _interspect_db_path: root=$root" >&2
-    echo "${root}/.clavain/interspect/interspect.db"
+    _interspect_project_db ".clavain/interspect/interspect.db" "$root"
+}
+
+# Prints the full path of a project file or folder, named relative to the project
+# root ($2, default: the selected project's). Every project file that Interspect
+# reads or writes by default is resolved here. It fails, and says why, when the
+# path could belong to another project as well: when any part below the root is a
+# symbolic link, or when the file has more than one hard link. What does not exist
+# yet is fine. The root itself may be an alias. Deliberate storage elsewhere is
+# $INTERSPECT_PRIVATE_DB, which has its own checks.
+_interspect_project_path() {
+    local rel="${1:-}" root="${2:-}" at part rest problem=""
+    if [[ -z "$root" ]]; then
+        root=$(_interspect_project_root) || {
+            echo "interspect: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
+            return 1
+        }
+    fi
+    case "/$rel/" in
+        *//*|*/./*|*/../*|*$'\n'*)
+            echo "interspect: refused a path that does not name a file inside the project" >&2
+            return 1 ;;
+    esac
+    at="${root%/}"
+    rest="$rel"
+    while [[ -n "$rest" && -z "$problem" ]]; do
+        part="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        at="$at/$part"
+        if [[ -L "$at" ]]; then
+            problem="is a symbolic link"
+        elif [[ -d "$at" ]]; then
+            [[ -z "$rest" || -x "$at" ]] || problem="cannot be searched"
+        elif [[ ! -e "$at" ]]; then
+            :
+        elif [[ -n "$rest" ]]; then
+            problem="is not a folder"
+        elif [[ ! -f "$at" ]]; then
+            problem="is not a regular file"
+        elif [[ -z "$(find "$at" -prune -type f -links 1 2>/dev/null)" && -e "$at" ]]; then
+            problem="has more than one hard link"
+        fi
+    done
+    if [[ -n "$problem" ]]; then
+        echo "interspect: refused $rel in the selected project: $part $problem" >&2
+        return 1
+    fi
+    printf '%s\n' "${root%/}/$rel"
+}
+
+# Prints the full path of each file in project folder $1 whose name ends in $2,
+# sorted, leaving out files that _interspect_project_path refuses. Fails when the
+# folder itself is refused; prints nothing when it does not exist.
+_interspect_project_files() {
+    local dir file
+    dir=$(_interspect_project_path "$1" "${3:-}") || return 1
+    for file in "$dir"/*"$2"; do
+        [[ -f "$file" ]] || continue
+        _interspect_project_path "$1/${file##*/}" "${3:-}" || true
+    done | LC_ALL=C sort
+}
+
+# Like _interspect_project_path, for an SQLite database and the files kept beside it.
+_interspect_project_db() {
+    local suffix
+    for suffix in -wal -shm -journal .collect.lock .tokens-cache.json; do
+        _interspect_project_path "$1$suffix" "${2:-}" >/dev/null || return 1
+    done
+    _interspect_project_path "$1" "${2:-}"
 }
 
 # Returns 0 if the candidate path is empty, non-directory, or a refused root
@@ -189,7 +258,9 @@ _interspect_project_root() {
         root="${root%$'\n'x}"
         [[ "$root" != *$'\n'* ]] || return 1
     fi
-    while [[ "$root" == */ && "$root" != "/" ]]; do
+    # "/." at the end would become the project's name.
+    while [[ "$root" == */ || "$root" == */. ]]; do
+        root="${root%.}"
         root="${root%/}"
     done
     printf '%s\n' "$root"
@@ -225,20 +296,23 @@ _interspect_project_name() {
 # ─── Kernel (ic) access ─────────────────────────────────────────────────────
 
 # Succeeds when `ic` can be bound to the selected project. Otherwise says why on
-# stderr, unless ic is not installed.
+# stderr, unless there is neither an ic nor a kernel database.
 _interspect_kernel_ready() {
-    local root
-    command -v ic &>/dev/null || return 1
+    local root db
     if ! root=$(_interspect_project_root); then
-        echo "interspect: kernel evidence skipped: no project root" >&2
+        command -v ic &>/dev/null && echo "interspect: kernel evidence skipped: no project root" >&2
         return 1
     fi
-    # A linked kernel is another project's: reading it would move that project's cursor.
-    if [[ -L "$root/.clavain" || -L "$root/.clavain/intercore.db" ]]; then
-        echo "interspect: kernel evidence skipped: the selected project's .clavain/intercore.db is reached through a symbolic link" >&2
+    # A shared kernel is another project's: reading it would move that project's position.
+    if ! db=$(_interspect_project_db ".clavain/intercore.db" "$root" 2>&1); then
+        echo "interspect: kernel evidence skipped: ${db#interspect: }" >&2
         return 1
     fi
-    if [[ ! -f "$root/.clavain/intercore.db" ]]; then
+    if ! command -v ic &>/dev/null; then
+        [[ -f "$db" ]] && echo "interspect: kernel evidence skipped: the ic command was not found" >&2
+        return 1
+    fi
+    if [[ ! -f "$db" ]]; then
         echo "interspect: kernel evidence skipped: the selected project has no .clavain/intercore.db" >&2
         return 1
     fi
@@ -260,76 +334,111 @@ _interspect_ic() {
     )
 }
 
-# Succeeds when ic can read the whole event position on stdin. If any part is
-# invalid, ic silently starts every source again from 0. It matches names without
-# regard to case and takes whole numbers only, so 1.0 is invalid. A source missing
-# from an older position counts as 0, but phase and dispatch have always been there.
-_interspect_event_position_valid() {
-    python3 -c '
-import json, sys
-
-SOURCES = {"phase", "dispatch", "interspect", "discovery", "review", "coordination"}
-
-class Pairs(list):
-    pass
-
-def refuse(value):
-    raise ValueError(value)
-
-try:
-    position = json.loads(sys.stdin.buffer.read().decode("utf-8"),
-                          object_pairs_hook=Pairs, parse_constant=refuse)
-except (ValueError, RecursionError):
-    sys.exit(1)
-if not isinstance(position, Pairs):
-    sys.exit(1)
-known = [(k.casefold(), v) for k, v in position if k.casefold() in SOURCES]
-valid = all(type(v) is int and 0 <= v < 2**63 for _, v in known)
-sys.exit(0 if valid and {"phase", "dispatch"} <= {k for k, _ in known} else 1)
-' 2>/dev/null
+# Prints the id of the active run in the selected project, whichever path to the
+# folder the run was started with. Prints nothing when there is none.
+_interspect_run_id() {
+    local root project
+    root=$(_interspect_project_root) || return 0
+    project=$(_interspect_ic --json run list --active 2>/dev/null |
+        python3 "$_INTERSPECT_INTAKE_MODULE" run-project "$root" 2>/dev/null) || project="$root"
+    _interspect_ic run current --project="$project" 2>/dev/null || true
 }
 
-# Read-only. Returns 0 if the kernel event cursor is readable, 1 if it was never
-# registered, 2 if it cannot be read or is invalid.
-_interspect_event_cursor_state() {
-    local position rc=0
-    position=$(_interspect_ic state get cursor interspect-consumer 2>/dev/null) || rc=$?
-    [[ "$rc" -ne 1 ]] || return 1
-    [[ "$rc" -eq 0 ]] && _interspect_event_position_valid <<< "$position" || return 2
+# Prints how many signed receipts the selected project's kernel holds, or
+# "unavailable" and the reason. It never prints 0 for a count it could not make.
+_interspect_receipt_count() {
+    local db count
+    if ! db=$(_interspect_project_db ".clavain/intercore.db" 2>&1); then
+        printf 'unavailable (%s)\n' "${db#interspect: }"
+    elif [[ ! -f "$db" ]]; then
+        printf 'unavailable (the selected project has no .clavain/intercore.db)\n'
+    elif ! command -v sqlite3 &>/dev/null; then
+        printf 'unavailable (the sqlite3 command was not found)\n'
+    elif ! count=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM sqlite_master WHERE name='action_receipts';" 2>/dev/null) ||
+        [[ "$count" != [01] ]]; then
+        printf 'unavailable (the kernel database cannot be read)\n'
+    elif [[ "$count" == 0 ]]; then
+        printf 'unavailable (the kernel database has no receipts table)\n'
+    elif ! count=$(sqlite3 -readonly "$db" "SELECT COUNT(*) FROM action_receipts WHERE agent_id LIKE 'sylveste://agent/interspect%';" 2>/dev/null) ||
+        [[ -z "$count" || "$count" == *[!0-9]* ]]; then
+        printf 'unavailable (the receipts cannot be counted)\n'
+    else
+        printf '%s\n' "$count"
+    fi
 }
 
-# Registers the durable kernel event cursor if the project's kernel lacks it.
-# Registering resets the position to 0, so an unreadable one must not trigger it.
-# Fails when no registered cursor with a readable position can be confirmed.
+# Where each source keeps its position in the kernel: its key and scope.
+_interspect_position_key() {
+    case "$1" in
+        events) printf '%s\n' "cursor interspect-consumer" ;;
+        review) printf '%s\n' "interspect-disagreement-review-cursor global" ;;
+        interlab) printf '%s\n' "interspect-interlab-mutation-cursor global" ;;
+        *) return 1 ;;
+    esac
+}
+
+# Prints the saved position of a source: events, review or interlab. Read-only.
+# Returns 1 if it was never set, 2 if it cannot be read or is invalid. ic's output
+# goes straight to the check, because the shell would drop NUL bytes from it.
+_interspect_position() {
+    local kind="$1" key scope
+    read -r key scope <<< "$(_interspect_position_key "$kind")"
+    (
+        _interspect_ic state get "$key" "$scope" 2>/dev/null |
+            python3 "$_INTERSPECT_INTAKE_MODULE" position "$kind" 2>/dev/null
+        rc=("${PIPESTATUS[@]}")
+        [[ "${rc[0]}" -ne 1 ]] || exit 1
+        [[ "${rc[0]}" -eq 0 && "${rc[1]}" -eq 0 ]] || exit 2
+    )
+}
+
+# Registers the durable kernel event position if the project's kernel lacks it.
+# Registering resets it to 0, so an unreadable one must not trigger it.
+# Fails when no registered, readable position can be confirmed.
 _interspect_ensure_kernel_cursor() {
     local rc=0
-    _interspect_event_cursor_state || rc=$?
+    _interspect_position events >/dev/null || rc=$?
     [[ "$rc" -eq 1 ]] || return "$rc"
     _interspect_ic events cursor register interspect-consumer --durable >/dev/null 2>&1
 }
 
-# Prints an `ic state` cursor, or 0 if it was never set. Fails when it cannot be
-# read, because starting again from 0 would ingest old rows twice.
-_interspect_kernel_cursor_get() {
-    local value rc=0
-    value=$(_interspect_ic state get "$1" "global" 2>/dev/null) || rc=$?
-    [[ "$rc" -eq 1 ]] && { value=0; rc=0; }
-    [[ "$rc" -eq 0 && "$value" =~ ^(0|[1-9][0-9]{0,17})$ ]] || return 1
-    printf '%s\n' "$value"
+# Moves a source's position past the records in $2 ("<source> <id>" lines), all of
+# which must be settled. It starts from the position saved now, not the one read
+# before, and never goes back. If it cannot be saved, the records are read again
+# next time and recognised.
+_interspect_position_advance() {
+    local kind="$1" settled="$2" key scope saved moved rc=0
+    [[ -n "$settled" ]] || return 0
+    saved=$(_interspect_position "$kind") || rc=$?
+    [[ "$rc" -ne 1 || "$kind" == events ]] || { saved=0; rc=0; }
+    [[ "$rc" -eq 0 ]] || return 1
+    moved=$(printf '%s' "$settled" | python3 "$_INTERSPECT_INTAKE_MODULE" advance "$kind" "$saved") || return 1
+    [[ -n "$moved" ]] || return 0
+    read -r key scope <<< "$(_interspect_position_key "$kind")"
+    printf '%s\n' "$moved" | _interspect_ic state set "$key" "$scope" >/dev/null 2>&1
 }
 
 # Prints on stderr why kernel evidence is not being read, if it is not. Read-only.
 _interspect_kernel_report() {
-    local rc=0 key
-    _interspect_kernel_ready || return 0
-    _interspect_event_cursor_state || rc=$?
-    if [[ "$rc" -eq 2 ]]; then
-        echo "interspect: kernel events paused: the position 'interspect-consumer' cannot be read" >&2
+    local rc kind key scope refused
+    if _interspect_kernel_ready; then
+        for kind in events review interlab; do
+            rc=0
+            _interspect_position "$kind" >/dev/null || rc=$?
+            [[ "$rc" -eq 2 ]] || continue
+            read -r key scope <<< "$(_interspect_position_key "$kind")"
+            if [[ "$kind" == events ]]; then
+                echo "interspect: kernel events paused: the position '$scope' cannot be read" >&2
+            else
+                echo "interspect: evidence paused: the position '$key' cannot be read" >&2
+            fi
+        done
     fi
-    for key in interspect-disagreement-review-cursor interspect-interlab-mutation-cursor; do
-        _interspect_kernel_cursor_get "$key" >/dev/null ||
-            echo "interspect: evidence paused: the position '$key' cannot be read" >&2
-    done
+    refused=$(sqlite3 -readonly "${_INTERSPECT_DB:-}" \
+        "SELECT COUNT(*) FROM interspect_intake WHERE outcome='refused';" 2>/dev/null) || refused=0
+    if [[ "$refused" -gt 0 ]] 2>/dev/null; then
+        echo "interspect: $refused kernel, review or interlab record(s) could not be used as evidence and were skipped" >&2
+    fi
 }
 
 # ─── DB initialization ──────────────────────────────────────────────────────
@@ -661,11 +770,12 @@ _interspect_load_manifest() {
         _INTERSPECT_ALWAYS_PROPOSE=()
         return 1
     }
-    local manifest="${root}/${_INTERSPECT_MANIFEST}"
-
     _INTERSPECT_PROTECTED_PATHS=()
     _INTERSPECT_ALLOW_LIST=()
     _INTERSPECT_ALWAYS_PROPOSE=()
+
+    local manifest
+    manifest=$(_interspect_project_path "$_INTERSPECT_MANIFEST" "$root") || return 1
 
     if [[ ! -f "$manifest" ]]; then
         echo "WARN: interspect manifest not found at ${manifest}" >&2
@@ -788,9 +898,10 @@ _interspect_load_confidence() {
     [[ -n "${_INTERSPECT_CONFIDENCE_LOADED:-}" ]] && return 0
     _INTERSPECT_CONFIDENCE_LOADED=1
 
-    local root
-    root=$(_interspect_project_root) || root=""
-    local conf="${root:+${root}/${_INTERSPECT_CONFIDENCE_JSON}}"
+    local conf=""
+    if _interspect_project_root >/dev/null; then
+        conf=$(_interspect_project_path "$_INTERSPECT_CONFIDENCE_JSON") || conf=""
+    fi
 
     # Defaults from design §3.3
     _INTERSPECT_MIN_SESSIONS=3
@@ -1186,7 +1297,10 @@ _interspect_validate_overrides_path() {
         echo "ERROR: FLUX_ROUTING_OVERRIDES_PATH must not contain '..' (got: ${filepath})" >&2
         return 1
     fi
-    return 0
+    # Without a project root no caller reads or writes the file.
+    _interspect_project_root >/dev/null || return 0
+    while [[ "$filepath" == ./* ]]; do filepath="${filepath#./}"; done
+    _interspect_project_path "$filepath" >/dev/null
 }
 
 # Read routing-overrides.json. Returns JSON or empty structure.
@@ -1255,10 +1369,13 @@ _interspect_read_routing_overrides_locked() {
         echo '{"version":1,"overrides":[]}'
         return 0
     }
-    local lockdir="${root}/.clavain/interspect"
-    local lockfile="${lockdir}/.git-lock"
+    local lockfile
+    lockfile=$(_interspect_project_path ".clavain/interspect/.git-lock" "$root") || {
+        echo '{"version":1,"overrides":[]}'
+        return 1
+    }
 
-    mkdir -p "$lockdir" 2>/dev/null || true
+    mkdir -p "${lockfile%/*}" 2>/dev/null || true
 
     if _interspect_have_flock; then
         (
@@ -1302,6 +1419,7 @@ _interspect_write_routing_overrides() {
 
     # Atomic write: temp file + rename
     local tmpfile="${fullpath}.tmp.$$"
+    rm -f -- "$tmpfile"  # a link left here would redirect the write
     echo "$content" | jq '.' > "$tmpfile"
 
     # Validate before replacing
@@ -2085,7 +2203,8 @@ _interspect_set_autonomy() {
         echo "ERROR: no project root: run inside a git repository or set CLAUDE_PROJECT_DIR" >&2
         return 1
     }
-    local conf="${root}/${_INTERSPECT_CONFIDENCE_JSON}"
+    local conf
+    conf=$(_interspect_project_path "$_INTERSPECT_CONFIDENCE_JSON" "$root") || return 1
 
     if [[ ! -f "$conf" ]]; then
         echo "ERROR: confidence.json not found at ${conf}" >&2
@@ -2209,6 +2328,7 @@ _interspect_same_session_proposed() {
     local root
     root=$(_interspect_project_root) || return 1
     local filepath="${FLUX_ROUTING_OVERRIDES_PATH:-.claude/routing-overrides.json}"
+    _interspect_validate_overrides_path "$filepath" || return 1
     local fullpath="${root}/${filepath}"
     [[ -f "$fullpath" ]] || return 1
 
@@ -2836,45 +2956,113 @@ _interspect_check_canaries() {
 # Consume the project's kernel, review and interlab evidence (one-shot batch).
 # Called at session start to catch up on events since last session. Each source has
 # its own position, so one that is empty or unreadable does not hold up the others.
-# If evidence cannot be stored, the rest wait: reading them would lose them.
+# Fails if any source could not be read or stored; that source then waits.
 # Args: $1=session_id
 _interspect_consume_kernel_events() {
-    local session_id="$1"
+    local session_id="$1" rc=0
 
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 0
 
-    _interspect_consume_event_stream "$session_id" || return $?
-
-    # Poll review events via separate query (not in UNION ALL)
-    _interspect_consume_review_events || true
-
-    # Poll interlab mutation outcomes (separate SQLite store, not the ic bus)
-    _interspect_consume_interlab_mutations "$session_id" || true
+    _interspect_consume_event_stream "$session_id" || rc=1
+    _interspect_consume_review_events "$session_id" || rc=1
+    _interspect_consume_interlab_mutations "$session_id" || rc=1
+    return "$rc"
 }
 
-# Consume phase/dispatch events. Uses ic events tail with --consumer for automatic
-# cursor tracking. Fails only when an event cannot be stored.
+# Reads one source, stores its records, then moves its position past those that are
+# settled: stored, or refused because of their own content. After the first failed
+# write nothing more is stored from that source, so its position never passes a
+# record that is still missing. Reading changes nothing in the kernel. A record
+# already stored by an interrupted run is recognised by its key.
+# Args: $1=events|review|interlab $2=session_id $3=function that prints the records
+#       after the position it is given
+_interspect_consume_source() {
+    local kind="$1" session_id="$2" reader="$3"
+    local position steps step source id key request diagnostic label
+    local failed=" " settled="" count=0 rc=0
+    _interspect_kernel_ready 2>/dev/null || return 0
+    if [[ "$kind" == events ]]; then
+        _interspect_ensure_kernel_cursor || rc=2
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+        position=$(_interspect_position "$kind") || rc=$?
+        [[ "$rc" -ne 1 || "$kind" == events ]] || { position=0; rc=0; }
+    fi
+    if [[ "$rc" -ne 0 ]]; then
+        echo "interspect: $kind evidence paused: its position cannot be read" >&2
+        return 0
+    fi
+    steps=$(
+        "$reader" "$position" 2>/dev/null |
+            python3 "$_INTERSPECT_INTAKE_MODULE" plan "$kind" "$position" "$session_id"
+        [[ "${PIPESTATUS[*]}" == "0 0" ]]
+    ) || {
+        echo "interspect: $kind evidence could not be read; its position was not moved" >&2
+        return 1
+    }
+    [[ -n "$steps" ]] || return 0
+
+    while IFS=$'\t' read -r step source id key request diagnostic label; do
+        [[ "$failed" != *" $source "* ]] || continue
+        rc=0
+        case "$step" in
+            store)
+                [[ "$label" != - ]] || label=""
+                _interspect_gate_insert "$request" "$diagnostic" "$key" "$label" </dev/null || rc=$?
+                [[ "$rc" -ne 3 ]] || { rc=0; _interspect_intake_refuse "$key" || rc=$?; }
+                ;;
+            refuse) _interspect_intake_refuse "$key" || rc=$? ;;
+            done)
+                settled+="$source $id"$'\n'
+                # Saved along the way too, so that a hook stopped halfway through
+                # a slow batch does not have to start it again.
+                if (( ++count % 25 == 0 )) && _interspect_position_advance "$kind" "$settled"; then
+                    settled=""
+                fi
+                ;;
+            *) rc=1 ;;
+        esac
+        if [[ "$rc" -ne 0 ]]; then
+            failed+="$source "
+            echo "interspect: evidence from '$source' could not be stored; it will be tried again" >&2
+        fi
+    done <<< "$steps"
+
+    if ! _interspect_position_advance "$kind" "$settled"; then
+        echo "interspect: the position of $kind evidence could not be saved; its records will be read again but not stored twice" >&2
+        return 1
+    fi
+    [[ "$failed" == " " ]]
+}
+
+# Notes that a record can never become evidence, so that the ones after it can be
+# read. The number of such records is shown by /interspect:interspect-status.
+_interspect_intake_refuse() {
+    printf '{"intake_key":"%s"}' "$1" |
+        python3 "$_INTERSPECT_GATE_MODULE" refuse "${_INTERSPECT_DB:-$(_interspect_db_path)}"
+}
+
+# No --limit that cuts the list: ic orders records by time, not id, so a cut list
+# can leave out a lower id than those it holds, and the position would pass it.
+_INTERSPECT_READ_ALL=1000000000000
+
+# Prints the kernel events after a position. Without --consumer, ic saves nothing.
+# It has no --since for its interspect source, so those events always start at 0 and
+# the intake drops the ones already read.
+_interspect_read_event_stream() {
+    local ids phase dispatch interspect discovery review coordination
+    # The position was printed by the intake: always these six numbers in this order.
+    ids="${1//[!0-9,]/}"
+    IFS=, read -r phase dispatch interspect discovery review coordination <<< "$ids"
+    _interspect_ic events tail --all --limit="$_INTERSPECT_READ_ALL" \
+        --since-phase="$phase" --since-dispatch="$dispatch" --since-discovery="$discovery" \
+        --since-review="$review" --since-coordination="$coordination"
+}
+
 # Args: $1=session_id
 _interspect_consume_event_stream() {
-    local session_id="$1"
-
-    # ic reads from event 0 when it cannot read the cursor, which would ingest old
-    # rows twice, so confirm the cursor first.
-    _interspect_ensure_kernel_cursor || return 0
-
-    # One-shot query: events since last consumer cursor position
-    local events_json
-    events_json=$(_interspect_ic events tail --all --consumer=interspect-consumer --limit=100 2>/dev/null) || return 0
-    [[ -z "$events_json" ]] && return 0
-
-    while IFS= read -r line; do
-        [[ -z "$line" ]] && continue
-
-        local request
-        request=$(printf '%s' "$line" | python3 "$_INTERSPECT_GATE_MODULE" kernel-event "$session_id") || continue
-        _interspect_gate_insert "$request" "$request" || return $?
-    done <<< "$events_json"
+    _interspect_consume_source events "$1" _interspect_read_event_stream
 }
 
 # Process a disagreement_resolved event from the kernel review_events table.
@@ -2898,48 +3086,13 @@ _interspect_process_execution_defect() {
     _interspect_gate_insert "$request" "$request"
 }
 
-# Consume review events from kernel and convert to interspect evidence.
-# Uses ic state for cursor persistence (separate from the event cursor system,
-# since review events are not in the UNION ALL stream).
+# Review events are stored in more detail than the event stream gives.
+_interspect_read_review_events() {
+    _interspect_ic events list-review --since="$1" --limit="$_INTERSPECT_READ_ALL"
+}
+
 _interspect_consume_review_events() {
-
-    local cursor_key="interspect-disagreement-review-cursor"
-    local since_review
-    since_review=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
-
-    # Query review events directly via dedicated ListReviewEvents query
-    local events_output
-    events_output=$(_interspect_ic events list-review --since="$since_review" --limit=100 2>/dev/null) || return 0
-
-    [[ -z "$events_output" ]] && return 0
-
-    local max_id="$since_review"
-    while IFS= read -r event_line; do
-        [[ -z "$event_line" ]] && continue
-
-        # Dispatch by event_type
-        local evt_type
-        evt_type=$(echo "$event_line" | jq -r '.event_type // "disagreement_resolved"') || evt_type="disagreement_resolved"
-        case "$evt_type" in
-            execution_defect)
-                _interspect_process_execution_defect "$event_line" || true
-                ;;
-            *)
-                _interspect_process_disagreement_event "$event_line" || true
-                ;;
-        esac
-
-        local event_id
-        event_id=$(echo "$event_line" | jq -r '.id // 0') || continue
-        if [[ "$event_id" -gt "$max_id" ]]; then
-            max_id="$event_id"
-        fi
-    done <<< "$events_output"
-
-    # Persist cursor
-    if [[ "$max_id" != "$since_review" ]]; then
-        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
-    fi
+    _interspect_consume_source review "${1:-unknown}" _interspect_read_review_events
 }
 
 # Consume interlab mutation outcomes into interspect evidence.
@@ -2956,72 +3109,23 @@ _interspect_consume_review_events() {
 # event "mutation_best" — _interspect_get_classified_patterns already groups and
 # classifies ALL evidence by (source,event), so these surface in analysis.
 #
-# Cursor is the max mutations.id seen, persisted via `ic state` (same mechanism
-# as the review-event consumer; interlab's DB is separate from the ic bus).
+# interlab's DB is separate from the ic bus; its position is kept in the kernel.
 _interspect_consume_interlab_mutations() {
-    local session_id="$1"
     command -v sqlite3 &>/dev/null || return 0
+    [[ -f "$(_interspect_interlab_db)" ]] || return 0
+    _interspect_consume_source interlab "$1" _interspect_read_interlab_mutations
+}
 
-    # interlab's mutation store (mirrors interlab DefaultDBPath()).
-    local mutations_db="${INTERLAB_MUTATIONS_DB:-$HOME/.local/share/interlab/mutations.db}"
-    [[ -f "$mutations_db" ]] || return 0
+# interlab's mutation store (mirrors interlab DefaultDBPath()).
+_interspect_interlab_db() {
+    printf '%s\n' "${INTERLAB_MUTATIONS_DB:-$HOME/.local/share/interlab/mutations.db}"
+}
 
-    local cursor_key="interspect-interlab-mutation-cursor"
-    local since_id
-    since_id=$(_interspect_kernel_cursor_get "$cursor_key") || return 0
-
-    # New winning mutations since the cursor, oldest-first so the cursor advances
-    # monotonically. -json keeps hypotheses with quotes/newlines intact.
-    local rows
-    rows=$(sqlite3 -json "$mutations_db" \
+# Winning mutations, oldest first. -json keeps quotes and newlines intact.
+_interspect_read_interlab_mutations() {
+    sqlite3 -readonly -json "$(_interspect_interlab_db)" \
         "SELECT id, task_type, hypothesis, quality_signal, campaign_id, created_at
-         FROM mutations
-         WHERE is_new_best = 1 AND id > $since_id
-         ORDER BY id ASC
-         LIMIT 100;" 2>/dev/null) || return 0
-    [[ -z "$rows" || "$rows" == "[]" ]] && return 0
-
-    local max_id="$since_id"
-    # Walk each row as a compact JSON object emitted one-per-line by jq.
-    while IFS= read -r row; do
-        [[ -z "$row" ]] && continue
-
-        local mid task_type hypothesis quality campaign created
-        mid=$(echo "$row" | jq -r '.id // 0' 2>/dev/null) || continue
-        task_type=$(echo "$row" | jq -r '.task_type // ""' 2>/dev/null) || task_type=""
-        hypothesis=$(echo "$row" | jq -r '.hypothesis // ""' 2>/dev/null) || hypothesis=""
-        quality=$(echo "$row" | jq -r '.quality_signal // 0' 2>/dev/null) || quality="0"
-        campaign=$(echo "$row" | jq -r '.campaign_id // ""' 2>/dev/null) || campaign=""
-        created=$(echo "$row" | jq -r '.created_at // ""' 2>/dev/null) || created=""
-
-        [[ -z "$task_type" ]] && continue
-
-        local context
-        context=$(jq -n \
-            --arg hypothesis "$hypothesis" \
-            --argjson quality "$quality" \
-            --arg campaign "$campaign" \
-            --arg created "$created" \
-            --argjson mutation_id "$mid" \
-            '{mutation_id:$mutation_id,hypothesis:$hypothesis,quality_signal:$quality,campaign_id:$campaign,created_at:$created}' \
-            2>/dev/null) || continue
-
-        # source_kind=pattern (10th arg): a mutation is a pattern, not an agent.
-        _interspect_insert_evidence \
-            "$session_id" "interlab:${task_type}" "mutation_best" \
-            "" "$context" "interspect-interlab-mutation" \
-            "$mid" "mutations" "" "pattern" \
-            2>/dev/null || true
-
-        if [[ "$mid" -gt "$max_id" ]]; then
-            max_id="$mid"
-        fi
-    done < <(echo "$rows" | jq -c '.[]' 2>/dev/null)
-
-    # Persist cursor only if it advanced.
-    if [[ "$max_id" != "$since_id" ]]; then
-        echo "$max_id" | _interspect_ic state set "$cursor_key" "global" 2>/dev/null || true
-    fi
+         FROM mutations WHERE is_new_best = 1 AND id > $1 ORDER BY id ASC LIMIT 100;"
 }
 
 # Get a summary of all canaries (for status display).
@@ -3086,10 +3190,10 @@ _interspect_mkdir_lock_release() { rm -rf "${1}.d" 2>/dev/null || true; }
 _interspect_flock_git() {
     local root
     root=$(_interspect_project_root) || return 1
-    local lockdir="${root}/.clavain/interspect"
-    local lockfile="${lockdir}/.git-lock"
+    local lockfile
+    lockfile=$(_interspect_project_path ".clavain/interspect/.git-lock" "$root") || return 1
 
-    mkdir -p "$lockdir" 2>/dev/null || true
+    mkdir -p "${lockfile%/*}" 2>/dev/null || true
 
     if _interspect_have_flock; then
         (
@@ -3217,12 +3321,18 @@ _interspect_migrate_gate() {
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" migrate "$_INTERSPECT_DB"
 }
 
+# With an intake key, a record is stored at most once, and status 3 means that its
+# own content rules it out, so trying again would not help.
+# Args: $1=request JSON $2=diagnostic $3=intake key (optional) $4=source label (optional)
 _interspect_gate_insert() {
-    local request="$1" diagnostic="$2" db
+    local request="$1" diagnostic="$2" key="${3:-}" label="${4:-}" db
     db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 1
-    diagnostic=$(_interspect_sanitize "$diagnostic") || return $?
+    diagnostic=$(_interspect_sanitize "$diagnostic") || return "$(( ${#key} ? 3 : 1 ))"
     diagnostic=$(_interspect_redact_secrets "$diagnostic") || return $?
+    if [[ -n "$label" ]]; then
+        label=$(_interspect_sanitize "$label") || return 3
+    fi
     local hours="${INTERSPECT_QUARANTINE_HOURS:-48}" quarantine=0
     if [[ "$hours" -gt 0 ]] 2>/dev/null; then
         quarantine=$(( $(date +%s) + hours * 3600 ))
@@ -3231,7 +3341,7 @@ _interspect_gate_insert() {
     project=$(_interspect_project_name 2>/dev/null) || project=""
     commit_sha=$(_interspect_project_commit_short 2>/dev/null) || commit_sha=""
     printf '%s' "$request" | python3 "$_INTERSPECT_GATE_MODULE" insert "$db" "$diagnostic" \
-        "$project" "$commit_sha" "$quarantine"
+        "$project" "$commit_sha" "$quarantine" ${key:+"$key"} ${label:+"$label"}
 }
 
 # Insert an evidence row with sanitization.
@@ -3673,7 +3783,8 @@ _interspect_calibrate_reviews() {
 
     local _project_root
     _project_root=$(dirname "$(dirname "$(dirname "$db")")")
-    local output_path="${_project_root}/os/Clavain/config/review-phase-calibration.yaml"
+    local output_path
+    output_path=$(_interspect_project_path "os/Clavain/config/review-phase-calibration.yaml" "$_project_root") || return 1
 
     local now
     now=$(date +%s)
@@ -3763,7 +3874,7 @@ _interspect_sweep_verdicts() {
     if [[ -z "$verdicts_dir" ]]; then
         local root=""
         root=$(_interspect_project_root) || return 0
-        verdicts_dir="${root}/.clavain/verdicts"
+        verdicts_dir=$(_interspect_project_path ".clavain/verdicts" "$root") || return 0
     fi
     local session_id="${2:-$(cat /tmp/interstat-session-id 2>/dev/null || echo "sweep")}"
 
@@ -3781,10 +3892,13 @@ _interspect_sweep_verdicts() {
         # Skip non-verdict files (synthesis, etc.)
         [[ "$verdict_name" == "synthesis" ]] && continue
 
+        _interspect_project_path "${verdict_file##*/}" "$verdicts_dir" >/dev/null || continue
+
         # Check content-aware marker for idempotency. The same verdict filename
         # is reused across quality-gates runs, so a filename-only marker would
         # permanently suppress later verdicts from the same agent.
-        local marker="${verdicts_dir}/.recorded-${verdict_name}"
+        local marker
+        marker=$(_interspect_project_path ".recorded-${verdict_name}" "$verdicts_dir") || continue
         local verdict_hash marker_hash
         verdict_hash=$(_interspect_verdict_file_digest "$verdict_file" 2>/dev/null || echo "")
         marker_hash=""
@@ -3815,6 +3929,7 @@ _interspect_sweep_verdicts() {
 
         if [[ $rc -eq 0 ]]; then
             # Write marker atomically (tmp+mv prevents partial marker on crash)
+            rm -f -- "${marker}.tmp"
             {
                 printf 'recorded_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
                 printf 'content_hash=%s\n' "$verdict_hash"
@@ -4041,9 +4156,8 @@ _interspect_write_routing_calibration() {
     scores=$(_interspect_compute_agent_scores)
     [[ "$scores" == "[]" || -z "$scores" ]] && return 2
 
-    local calibration_dir
-    calibration_dir="$(dirname "$db")"
-    local calibration_path="${calibration_dir}/routing-calibration.json"
+    local calibration_path
+    calibration_path=$(_interspect_project_path "routing-calibration.json" "$(dirname "$db")") || return 1
 
     # Build the agent-owned calibration update (v2 with source weighting).
     local calibration_json
@@ -4094,6 +4208,8 @@ _interspect_auto_calibrate() {
     # clavain-cli reads and writes $CLAVAIN_DIR/interspect, by default under $HOME.
     local root
     root=$(_interspect_project_root) || return 0
+    _interspect_project_db ".clavain/interspect/interspect.db" "$root" >/dev/null || return 0
+    _interspect_project_path "$_INTERSPECT_CONFIDENCE_JSON" "$root" >/dev/null || return 0
     CLAVAIN_DIR="$root/.clavain" clavain-cli interspect-calibrate-thresholds --window-days=30 2>/dev/null || true
 
     # Review phase calibration
@@ -4111,7 +4227,7 @@ _interspect_auto_calibrate() {
         _db=$(_interspect_db_path 2>/dev/null) || return 0
         _project_root=$(_interspect_project_root 2>/dev/null) || return 0
         _clavain_script="${_project_root}/os/Clavain/scripts/calibrate-decomposition.py"
-        _clavain_config="${_project_root}/os/Clavain/config/decomposition-calibration.yaml"
+        _clavain_config=$(_interspect_project_path "os/Clavain/config/decomposition-calibration.yaml" "$_project_root") || return 0
         if [[ -f "$_clavain_script" && -f "$_clavain_config" ]]; then
             python3 "$_clavain_script" --db "$_db" --config "$_clavain_config" 2>/dev/null || true
         fi
@@ -4303,7 +4419,8 @@ _interspect_write_plan_execution_calibration() {
     local stats out root
     stats=$(_interspect_compute_plan_execution_stats) || return 0
     root=$(_interspect_project_root) || return 0
-    out="${root}/.clavain/interspect/plan-execution-calibration.json"
+    out=$(_interspect_project_path ".clavain/interspect/plan-execution-calibration.json" "$root") || return 0
+    rm -f -- "${out}.tmp"
     printf '%s' "$stats" | jq --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{schema_version: 1, generated_at: $ts} + .' > "${out}.tmp" 2>/dev/null && mv "${out}.tmp" "$out"
 }
@@ -4320,9 +4437,8 @@ _interspect_write_delegation_calibration() {
     sufficient=$(echo "$stats" | jq -r '.sufficient_data // false' 2>/dev/null)
     [[ "$sufficient" != "true" ]] && return 0
 
-    local calibration_dir
-    calibration_dir="$(dirname "$db")"
-    local calibration_path="${calibration_dir}/delegation-calibration.json"
+    local calibration_path
+    calibration_path=$(_interspect_project_path "delegation-calibration.json" "$(dirname "$db")") || return 1
 
     # Build calibration JSON
     local calibration_json
@@ -4338,6 +4454,7 @@ _interspect_write_delegation_calibration() {
 
     # Atomic write: tmp + validate + mv
     local tmpfile="${calibration_path}.tmp.$$"
+    rm -f -- "$tmpfile"  # a link left here would redirect the write
     printf '%s\n' "$calibration_json" > "$tmpfile"
     if ! jq -e '.' "$tmpfile" >/dev/null 2>&1; then
         rm -f "$tmpfile"
@@ -4397,9 +4514,8 @@ _interspect_read_overlays() {
 
     local root
     root=$(_interspect_project_root) || return 0
-    local overlay_dir="${root}/.clavain/interspect/overlays/${agent}"
-
-    [[ -d "$overlay_dir" ]] || return 0
+    local overlay_files
+    overlay_files=$(_interspect_project_files ".clavain/interspect/overlays/${agent}" .md "$root") || return 1
 
     local content=""
     local overlay_file
@@ -4414,7 +4530,7 @@ _interspect_read_overlays() {
                 content+="$body"
             fi
         fi
-    done < <(printf '%s\n' "${overlay_dir}"/*.md | sort)
+    done <<< "$overlay_files"
 
     printf '%s' "$content"
 }
@@ -4493,7 +4609,8 @@ _interspect_write_overlay() {
 
     # Assemble path from validated components (F9)
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
-    local fullpath="${root}/${rel_path}"
+    local fullpath
+    fullpath=$(_interspect_project_path "$rel_path" "$root") || return 1
 
     # Containment assertion (F9): resolved path must stay within overlays dir
     local overlays_root="${root}/.clavain/interspect/overlays/"
@@ -4669,7 +4786,8 @@ _interspect_disable_overlay() {
     local root
     root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/overlays/${agent}/${overlay_id}.md"
-    local fullpath="${root}/${rel_path}"
+    local fullpath
+    fullpath=$(_interspect_project_path "$rel_path" "$root") || return 1
 
     if [[ ! -f "$fullpath" ]]; then
         echo "ERROR: Overlay ${overlay_id} not found for ${agent}" >&2
@@ -4721,6 +4839,7 @@ _interspect_disable_overlay_locked() {
     # Only modifies within frontmatter (between first and second ---)
     local tmpfile="${fullpath}.tmp.$$"
     trap 'rm -f "$tmpfile"' RETURN
+    rm -f "$tmpfile"
     awk '
         /^---$/ { delim++ }
         delim == 1 && /^active: true$/ { $0 = "active: false" }
@@ -4905,8 +5024,9 @@ _interspect_discover_project_dbs() {
     local current_db
     current_db=$(_interspect_db_path 2>/dev/null) || current_db=""
 
-    find "$home_projects" -maxdepth 5 -path '*/.clavain/interspect/interspect.db' -type f 2>/dev/null | while read -r db_path; do
-        [[ "$db_path" == "$current_db" ]] && continue
+    find "$home_projects" -maxdepth 5 -path '*/.clavain/interspect/interspect.db' -type f -links 1 2>/dev/null | while IFS= read -r db_path; do
+        # -ef: the current project may have been selected through an alias.
+        [[ -n "$current_db" && "$db_path" -ef "$current_db" ]] && continue
         echo "$db_path"
     done
 }
@@ -5299,7 +5419,8 @@ _interspect_write_tool_remediation() {
     local root
     root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
-    local fullpath="${root}/${rel_path}"
+    local fullpath
+    fullpath=$(_interspect_project_path "$rel_path" "$root") || return 1
 
     # Containment: resolved path must stay within tool-remediations dir
     local tr_root="${root}/.clavain/interspect/tool-remediations/"
@@ -5415,7 +5536,8 @@ _interspect_disable_tool_remediation() {
     local root
     root=$(_interspect_project_root) || return 1
     local rel_path=".clavain/interspect/tool-remediations/${source}/${overlay_id}.md"
-    local fullpath="${root}/${rel_path}"
+    local fullpath
+    fullpath=$(_interspect_project_path "$rel_path" "$root") || return 1
 
     if [[ ! -f "$fullpath" ]]; then
         echo "ERROR: Tool remediation ${overlay_id} not found for ${source}" >&2
@@ -5430,6 +5552,7 @@ _interspect_disable_tool_remediation() {
     # Toggle active: true → active: false in frontmatter (awk state machine
     # mirrors _interspect_disable_overlay_locked).
     local tmpfile="${fullpath}.tmp.$$"
+    rm -f "$tmpfile"
     awk '
         /^---$/ { delim++ }
         delim == 1 && /^active: true$/ { $0 = "active: false" }
@@ -5515,7 +5638,7 @@ _interspect_load_skill_autonomy_policy() {
 
     local root="" policy=""
     if root=$(_interspect_project_root); then
-        policy="${root}/.clavain/interspect/skill-autonomy-policy.json"
+        policy=$(_interspect_project_path ".clavain/interspect/skill-autonomy-policy.json" "$root") || policy=""
     fi
 
     _INTERSPECT_SKILL_AUTO_APPLY="$_INTERSPECT_SKILL_AUTO_APPLY_DEFAULT"

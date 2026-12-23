@@ -58,11 +58,13 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
+    Answer,
     ProjectRootError,
+    SkillEvidence,
+    collect_pending,
     log,
     pending_evidence,
     resolve_db_and_root,
-    write_signal,
 )
 
 SIGNAL_KIND = "bead_close"
@@ -107,21 +109,21 @@ def load_beads(beads_path: Path) -> list[Bead]:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            bid = obj.get("id")
-            status = obj.get("status")
-            if not bid or not status:
-                continue
-            beads.append(
-                Bead(
-                    id=bid,
-                    status=status,
-                    started_at=_parse_ts(obj.get("started_at")),
-                    closed_at=_parse_ts(obj.get("closed_at")),
-                    updated_at=_parse_ts(obj.get("updated_at")),
+                bid = obj.get("id")
+                status = obj.get("status")
+                if not bid or not status:
+                    continue
+                beads.append(
+                    Bead(
+                        id=str(bid),
+                        status=str(status),
+                        started_at=_parse_ts(obj.get("started_at")),
+                        closed_at=_parse_ts(obj.get("closed_at")),
+                        updated_at=_parse_ts(obj.get("updated_at")),
+                    )
                 )
-            )
+            except (ArithmeticError, AttributeError, RecursionError, ValueError):
+                continue  # one unreadable line must not hide the others
     return beads
 
 
@@ -220,18 +222,18 @@ def collect(
         "skipped_no_match": 0,
         "skipped_unresolved": 0,
         "skipped_dup": 0,
+        "skipped_error": 0,
     }
-    pending = pending_evidence(conn, SIGNAL_KIND, limit)
+    pending = pending_evidence(conn, SIGNAL_KIND)
     stats["pending"] = len(pending)
 
     # Cache parsed beads per resolved file (many invocations share a project).
     beads_cache: dict[str, list[Bead]] = {}
 
-    for ev in pending:
+    def find_answer(ev: SkillEvidence) -> Answer | str:
         beads_path = resolve_beads_path(ev.project, repo_root)
         if beads_path is None:
-            stats["skipped_no_beads"] += 1
-            continue
+            return "skipped_no_beads"
         key = str(beads_path)
         if key not in beads_cache:
             beads_cache[key] = load_beads(beads_path)
@@ -239,29 +241,22 @@ def collect(
 
         inv_ts = _parse_ts(ev.ts)
         if inv_ts is None:
-            stats["skipped_no_match"] += 1
-            continue
+            return "skipped_no_match"
 
         bead = attribute_bead(beads, inv_ts, tie_window_s)
         if bead is None:
-            stats["skipped_no_match"] += 1
-            continue
+            return "skipped_no_match"
 
         scored = score_bead(bead, inv_ts, window_days)
         if scored is None:
-            stats["skipped_unresolved"] += 1
-            continue
+            return "skipped_unresolved"
 
         value, raw = scored
-        meta = json.dumps({"bead": bead.id, "bead_status": bead.status})
-        if dry_run:
-            stats["written"] += 1
-            continue
-        if write_signal(conn, ev, SIGNAL_KIND, value, raw_value=raw, metadata=meta):
-            stats["written"] += 1
-        else:
-            stats["skipped_dup"] += 1
+        return Answer(value, raw, json.dumps({"bead": bead.id, "bead_status": bead.status}))
 
+    collect_pending(
+        conn, SIGNAL_KIND, pending, find_answer, stats, dry_run=dry_run, limit=limit
+    )
     return stats
 
 
@@ -269,7 +264,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
+    ap.add_argument("--limit", type=int, default=None, help="Max signals to write")
     ap.add_argument("--repo-root", default=None)
     ap.add_argument("--window-days", type=int, default=7, help="Close window after invocation")
     ap.add_argument(
@@ -311,7 +306,8 @@ def main() -> int:
         f"collect_bead_close: pending={stats['pending']} written={stats['written']} "
         f"skipped_no_beads={stats['skipped_no_beads']} "
         f"skipped_no_match={stats['skipped_no_match']} "
-        f"skipped_unresolved={stats['skipped_unresolved']}"
+        f"skipped_unresolved={stats['skipped_unresolved']} "
+        f"skipped_error={stats['skipped_error']}"
         + ("  (dry-run)" if args.dry_run else "")
     )
     return 0

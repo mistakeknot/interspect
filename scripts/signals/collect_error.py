@@ -30,39 +30,27 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
+    Answer,
     ProjectRootError,
+    collect_pending,
     log,
     pending_evidence,
     resolve_db_and_root,
-    write_signal,
 )
 
 SIGNAL_KIND = "error"
 
 
 def collect(conn: sqlite3.Connection, *, dry_run: bool, limit: int | None) -> dict[str, int]:
-    stats = {"pending": 0, "written": 0, "skipped": 0}
-    pending = pending_evidence(conn, SIGNAL_KIND, limit)
+    stats = {"pending": 0, "written": 0, "skipped": 0, "skipped_error": 0}
+    pending = pending_evidence(conn, SIGNAL_KIND)
     stats["pending"] = len(pending)
-
-    for ev in pending:
-        # No recoverable exit/error context on the evidence row → default success.
-        value = 1.0
-        if dry_run:
-            stats["written"] += 1
-            continue
-        if write_signal(
-            conn,
-            ev,
-            SIGNAL_KIND,
-            value,
-            raw_value=0.0,
-            metadata='{"recovered":"default-success"}',
-        ):
-            stats["written"] += 1
-        else:
-            stats["skipped"] += 1
-
+    # No recoverable exit/error context on the evidence row → default success.
+    success = Answer(1.0, 0.0, '{"recovered":"default-success"}')
+    collect_pending(
+        conn, SIGNAL_KIND, pending, lambda ev: success, stats,
+        dry_run=dry_run, limit=limit, duplicate="skipped",
+    )
     return stats
 
 
@@ -70,7 +58,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
+    ap.add_argument("--limit", type=int, default=None, help="Max signals to write")
     ap.add_argument("--repo-root", default=None)
     args = ap.parse_args()
 
@@ -94,7 +82,7 @@ def main() -> int:
 
     log(
         f"collect_error: pending={stats['pending']} written={stats['written']} "
-        f"skipped={stats['skipped']}"
+        f"skipped={stats['skipped']} skipped_error={stats['skipped_error']}"
         + ("  (dry-run)" if args.dry_run else "")
     )
     return 0
