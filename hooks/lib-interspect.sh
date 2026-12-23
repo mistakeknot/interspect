@@ -378,9 +378,10 @@ _interspect_receipt_count() {
 }
 
 # Succeeds when ic can read the whole event position on stdin. If any part is
-# invalid, ic silently starts every source again from 0. It matches names without
-# regard to case and takes whole numbers only, so 1.0 is invalid. A source missing
-# from an older position counts as 0, but phase and dispatch have always been there.
+# invalid, ic silently starts every source again from 0. It takes whole numbers
+# only, so 1.0 is invalid. It reads names without regard to case but writes them in
+# lower case, so any other spelling was not written by ic and is refused. A source
+# missing from an older position counts as 0, but phase and dispatch are always there.
 _interspect_event_position_valid() {
     python3 -c '
 import json, sys
@@ -402,9 +403,9 @@ if not isinstance(position, Pairs):
     sys.exit(1)
 known = [(k.casefold(), v) for k, v in position if k.casefold() in SOURCES]
 valid = all(type(v) is int and 0 <= v < 2**63 for _, v in known)
-names = [k for k, _ in known]
+names = [k for k, _ in position if k.casefold() in SOURCES]
 unique = len(names) == len(set(names))
-sys.exit(0 if valid and unique and {"phase", "dispatch"} <= set(names) else 1)
+sys.exit(0 if valid and unique and {"phase", "dispatch"} <= set(names) <= SOURCES else 1)
 ' 2>/dev/null
 }
 
