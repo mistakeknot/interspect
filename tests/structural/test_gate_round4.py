@@ -74,18 +74,13 @@ def skill_signals(db, state, n=1, value=0.0):
 
 
 @pytest.mark.parametrize('state', ['quarantined', 'migrated', 'wrong_skill', 'wrong_session', 'orphan'])
-@pytest.mark.parametrize('reader', ['means', 'count', 'action', 'overlay', 'command'])
+@pytest.mark.parametrize('reader', ['means', 'count', 'action', 'overlay'])
 def test_skill_tune_requires_eligible_backing_tuple(db, state, reader):
     skill_signals(db, state)
-    if reader == 'command':
-        doc = (ROOT / 'commands/interspect-tune.md').read_text()
-        query = next(line for line in doc.splitlines() if line.startswith('SIGNAL_COUNT='))
-        script = 'DB="$_INTERSPECT_DB"; TARGET=test:skill; ' + query + '; echo "$SIGNAL_COUNT"'
-    else:
-        script = {'means': '_interspect_skill_signal_means test:skill',
-                  'count': '_interspect_skill_invocation_count test:skill',
-                  'action': '_interspect_select_skill_action test:skill',
-                  'overlay': '_interspect_generate_skill_overlay test:skill skill_md_body_rewrite'}[reader]
+    script = {'means': '_interspect_skill_signal_means test:skill',
+              'count': '_interspect_skill_invocation_count test:skill',
+              'action': '_interspect_select_skill_action test:skill',
+              'overlay': '_interspect_generate_skill_overlay test:skill skill_md_body_rewrite'}[reader]
     result = shell(db, script)
     if reader == 'overlay':
         assert result.returncode != 0 and 'PROPOSED' not in result.stdout

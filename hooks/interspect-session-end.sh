@@ -37,14 +37,7 @@ sqlite3 "$_INTERSPECT_DB" \
     "UPDATE sessions SET end_ts = '${TS}' WHERE session_id = '${E_SID}' AND end_ts IS NULL;" \
     2>/dev/null || true
 
-# Record canary samples (if any active canaries exist)
-# Fail-open: errors here must not block session teardown
-_interspect_record_canary_sample "$SESSION_ID" 2>/dev/null || true
-
-# Evaluate any canaries whose window has completed
-_interspect_check_canaries >/dev/null 2>&1 || true
-
-# Auto-calibrate confidence thresholds from canary outcomes (fail-open)
-_interspect_auto_calibrate 2>/dev/null || true
+# Canary sampling, canary evaluation and calibration are frozen: nothing here
+# runs them. Stored rows stay readable.
 
 exit 0

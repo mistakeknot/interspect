@@ -1,15 +1,15 @@
 ---
 name: interspect-disable-autonomy
-description: Disable autonomous mode — all overrides require explicit approval
+description: Clear the stored autonomous-mode setting; optionally revert all exclusions
 argument-hint: ""
 disable-model-invocation: true
 ---
 
 # Interspect: Disable Autonomy
 
-Return to propose mode (default). All future routing overrides will require explicit approval via `/interspect:interspect-approve`.
+Automatic reviewer picking is frozen, so no override is proposed or applied automatically whatever this setting says. This command clears a stored autonomous-mode setting and can revert every active exclusion.
 
-Existing overrides are not affected — they remain active with their canary monitoring.
+Without `--revert-all`, existing overrides stay active. Nothing monitors them.
 
 ## Locate Library
 
@@ -35,7 +35,7 @@ CURRENT_STATE="${_INTERSPECT_AUTONOMY:-false}"
 ```
 
 If already disabled:
-> "Propose mode is already active (autonomy disabled). Overrides require explicit approval via `/interspect:interspect-approve`."
+> "Autonomous mode is already off. Exclusions are only made by hand, with `/interspect:interspect-override`."
 
 ## Apply
 
@@ -53,15 +53,14 @@ If the user passed `--revert-all --confirm`:
 If `--revert-all` without `--confirm`:
 - Show count of active overrides and ask for confirmation via AskUserQuestion
 
-Note: `--revert-all` is manual-only. The system breaker auto-disable only stops new proposals — it does NOT auto-revert existing overrides.
+Note: nothing reverts existing overrides automatically.
 
 ## Report
 
 ```
-Autonomous mode **disabled**. Returned to propose mode.
+Autonomous mode **disabled**.
 
-- Future routing overrides will require `/interspect:interspect-approve`
-- Existing overrides and canaries are unaffected
-- Run `/interspect:interspect-enable-autonomy` to re-enable
+- Exclusions are only made by hand, with `/interspect:interspect-override`
+- Existing overrides are unaffected
 - Run `/interspect:interspect-disable-autonomy --revert-all --confirm` to also revert all active overrides
 ```

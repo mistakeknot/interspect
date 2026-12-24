@@ -345,26 +345,6 @@ printf -- '---\nactive: true\n---\noverlay from B\n' > "$REPO_B/.clavain/intersp
 printf -- '---\nactive: true\n---\nremediation from A\n' > "$REPO_A/.clavain/interspect/tool-remediations/Bash/tr-a.md"
 printf -- '---\nactive: true\n---\nremediation from B\n' > "$REPO_B/.clavain/interspect/tool-remediations/Bash/tr-b.md"
 
-# 8a. interspect-approve.md Read Pending Proposals (separate block!)
-APPROVE_BLK=$(extract_bash_block "$REPO_ROOT/commands/interspect-approve.md" "PROPOSALS=")
-out=$(
-    cd "$REPO_B"
-    export CLAUDE_PLUGIN_ROOT="$REPO_ROOT" CLAUDE_PROJECT_DIR="$REPO_A" HOME="$TEST_DIR/home"
-    unset INTERSPECT_PRIVATE_DB
-    bash -c "$APPROVE_BLK"$'\necho "PROPOSALS=$PROPOSALS"'
-) 2>/dev/null
-[[ "$out" == *"fd-from-a"* && "$out" != *"fd-from-b"* ]]
-assert_ok "interspect-approve block selects CLAUDE_PROJECT_DIR over CWD when run separately" "$?"
-
-rc=0
-out=$(
-    cd "$EMPTY_CWD"
-    export CLAUDE_PLUGIN_ROOT="$REPO_ROOT" HOME="$TEST_DIR/home"
-    unset CLAUDE_PROJECT_DIR INTERSPECT_PRIVATE_DB
-    bash -c "$APPROVE_BLK" 2>&1
-) || rc=$?
-assert_fail "interspect-approve block fails in non-git CWD with no CLAUDE_PROJECT_DIR" "$rc"
-
 # 8b. interspect-effectiveness.md Skill Mode (separate block!)
 EFF_BLK=$(extract_bash_block "$REPO_ROOT/commands/interspect-effectiveness.md" "HIST_DIR=")
 out=$(

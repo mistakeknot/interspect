@@ -6,7 +6,7 @@ argument-hint: "<agent-name> | tool:<source> | --source-kind=skill <skill> | <co
 
 # Interspect Revert
 
-Remove a routing override and optionally blacklist the pattern so it won't re-propose.
+Remove a routing override and optionally blacklist the pattern. Proposals are frozen, so nothing re-proposes an exclusion today; a blacklist entry only matters if they are ever turned back on.
 
 <revert_target> #$ARGUMENTS </revert_target>
 
@@ -138,11 +138,11 @@ REVERT_EXIT=$?
 After successful revert, ask the user whether to blacklist:
 
 ```
-Override for {agent} has been removed. Should interspect re-propose this if evidence accumulates?
+Override for {agent} has been removed. Proposals are frozen, so it will not come back by itself. Should it also be blacklisted in case they are turned back on?
 
 Options:
-- "Allow future proposals" (Recommended) — Agent can be proposed again if evidence warrants it
-- "Blacklist permanently" — Never re-propose this exclusion
+- "Leave it unlisted" (Recommended) — No blacklist entry
+- "Blacklist permanently" — Never propose this exclusion, even if proposals return
 ```
 
 If "Blacklist permanently":
@@ -154,9 +154,9 @@ _interspect_blacklist_pattern "$AGENT" "User reverted via /interspect:interspect
 
 ```
 Reverted routing override for **{agent}**.
-{if blacklisted: "Pattern blacklisted — interspect won't re-propose this exclusion.
-Run `/interspect:interspect-unblock {agent}` to allow future proposals."}
-{if not blacklisted: "Interspect may re-propose this exclusion if evidence warrants it."}
+{if blacklisted: "Pattern blacklisted.
+Run `/interspect:interspect-unblock {agent}` to remove the entry."}
+{if not blacklisted: "No blacklist entry was added. Proposals are frozen, so nothing will re-propose it."}
 ```
 
 ## Overlay Revert
@@ -217,14 +217,14 @@ _interspect_disable_overlay "$AGENT" "$overlay_id"
 
 ### Blacklist Decision (Overlay)
 
-Same flow as routing override blacklist — ask whether to allow future overlay proposals for this agent.
+Same flow as routing override blacklist — ask whether to blacklist overlays for this agent in case proposals return.
 
 ### Report (Overlay)
 
 ```
 Disabled {count} overlay(s) for **{agent}**: {overlay_ids joined}.
-{if blacklisted: "Pattern blacklisted — interspect won't re-propose overlays for this agent."}
-{if not blacklisted: "Interspect may re-propose overlays if new evidence warrants it."}
+{if blacklisted: "Pattern blacklisted for this agent."}
+{if not blacklisted: "No blacklist entry was added. Proposals are frozen, so nothing will re-propose one."}
 Canary monitoring closed for disabled overlays.
 ```
 
@@ -304,9 +304,8 @@ The CLAUDE.md rules added at apply time were NOT auto-removed — review your CL
 under "## Tool Usage" and remove obsolete entries manually if desired.
 ```
 
-Note: tool remediations don't have a routing-override-style blacklist concept — patterns
-will surface again if new tool-time evidence accumulates (apply with a different overlay_id
-or refresh the existing rules).
+Note: tool remediations don't have a routing-override-style blacklist concept — the
+patterns can still show up in reports, but nothing proposes or applies a remediation now.
 
 ## Skill Overlay Revert
 

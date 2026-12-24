@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # Interspect Unblock
 
-Remove a pattern from the blacklist so interspect can propose it again.
+Remove a pattern from the blacklist. Proposals are frozen, so this changes nothing else today.
 
 <unblock_target> #$ARGUMENTS </unblock_target>
 
@@ -33,4 +33,4 @@ fi
 _interspect_unblacklist_pattern "$AGENT"
 ```
 
-Report: "Unblocked {agent}. Interspect may propose this exclusion again if evidence warrants it." or "No blacklist entry found for {agent}."
+Report: "Unblocked {agent}. Proposals are frozen, so nothing will propose it automatically." or "No blacklist entry found for {agent}."

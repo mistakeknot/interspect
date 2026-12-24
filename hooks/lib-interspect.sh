@@ -459,6 +459,29 @@ _interspect_kernel_report() {
 
 # ─── DB initialization ──────────────────────────────────────────────────────
 
+# Refuse an interlab result that is already recorded. The evidence store is shared,
+# but each kernel keeps its own cursor, so a client using another kernel can offer
+# the same result again. The rule lives in the database so that it also covers older
+# clients, and is installed whenever the store is opened, so it is there before one
+# of them runs. Stored context is cut at 500 characters. A row is refused only when
+# its context still identifies the result: it is complete (a line break inside JSON
+# text is always escaped, so the ending cannot occur earlier), or it leads with the
+# checksum. A cut row from an older client is kept, even if that repeats a result.
+# Args: $1=db
+_interspect_ensure_mutation_guard() {
+    _interspect_sqlite_write "$1" "CREATE TRIGGER IF NOT EXISTS evidence_mutation_once
+        BEFORE INSERT ON evidence
+        WHEN NEW.event = 'mutation_best'
+             AND (substr(NEW.context, -3) = char(34, 10, 125)
+                  OR instr(NEW.context, '\"result_checksum\":') > 0)
+        BEGIN
+            SELECT RAISE(IGNORE) WHERE EXISTS (
+                SELECT 1 FROM evidence
+                WHERE source_event_id = NEW.source_event_id AND event = NEW.event
+                  AND source = NEW.source AND context = NEW.context);
+        END;" >/dev/null
+}
+
 # Ensure the database and all tables exist. Fast-path: skip if file exists.
 # Sets global _INTERSPECT_DB to the resolved path for callers.
 _interspect_ensure_db() {
@@ -548,6 +571,7 @@ SKILLMIGRATE
         sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN baseline_pattern_counts TEXT;" 2>/dev/null || true
         # Create sentinels table for TTL caching (og7m.19: system breaker)
         sqlite3 "$_INTERSPECT_DB" "CREATE TABLE IF NOT EXISTS sentinels (key TEXT PRIMARY KEY, value TEXT NOT NULL);" 2>/dev/null || true
+        _interspect_ensure_mutation_guard "$_INTERSPECT_DB" || true
         # Ensure overlays directory exists (Type 1 modifications)
         mkdir -p "$(dirname "$_INTERSPECT_DB")/overlays" 2>/dev/null || true
         # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
@@ -721,6 +745,7 @@ SQL
     # and unset here. Bug fix.
     sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN project TEXT DEFAULT '';" 2>/dev/null || true
     sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN cohort_key TEXT DEFAULT '';" 2>/dev/null || true
+    _interspect_ensure_mutation_guard "$_INTERSPECT_DB" || true
 
     # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
     _interspect_ensure_kernel_cursor || true
@@ -1456,13 +1481,14 @@ _interspect_write_routing_overrides() {
 }
 
 # Check if an override exists for an agent.
-# Args: $1=agent_name
+# Args: $1=agent_name $2=action (optional; "exclude" ignores waiting proposals)
 # Returns: 0 if exists, 1 if not
 _interspect_override_exists() {
-    local agent="$1"
+    local agent="$1" action="${2:-}"
     local current
     current=$(_interspect_read_routing_overrides)
-    echo "$current" | jq -e --arg agent "$agent" '.overrides[] | select(.agent == $agent)' >/dev/null 2>&1
+    echo "$current" | jq -e --arg agent "$agent" --arg action "$action" \
+        '.overrides[] | select(.agent == $agent and ($action == "" or .action == $action))' >/dev/null 2>&1
 }
 
 # ─── Apply Routing Override ──────────────────────────────────────────────────
@@ -1546,7 +1572,7 @@ _interspect_apply_routing_override() {
     commit_sha=$(echo "$flock_output" | tail -1)
 
     echo "SUCCESS: Excluded ${agent}. Commit: ${commit_sha}"
-    echo "Canary monitoring active. Run /interspect:interspect-status after 5-10 sessions to check impact."
+    echo "Its effect is not monitored automatically."
     echo "To undo: /interspect:interspect-revert ${agent}"
     return 0
 }
@@ -1570,9 +1596,10 @@ _interspect_apply_override_locked() {
         current='{"version":1,"overrides":[]}'
     fi
 
-    # 2. Dedup check (inside lock — TOCTOU-safe)
+    # 2. Dedup check (inside lock — TOCTOU-safe). A waiting proposal is not an
+    # exclusion, so excluding that agent counts as new.
     local is_new=1
-    if echo "$current" | jq -e --arg agent "$agent" '.overrides[] | select(.agent == $agent)' >/dev/null 2>&1; then
+    if echo "$current" | jq -e --arg agent "$agent" '.overrides[] | select(.agent == $agent and .action == "exclude")' >/dev/null 2>&1; then
         echo "INFO: Override for ${agent} already exists, updating metadata." >&2
         is_new=0
     fi
@@ -1590,22 +1617,7 @@ _interspect_apply_override_locked() {
         confidence="1.0"
     fi
 
-    # 4. Build canary snapshot for JSON (DB remains authoritative for live state)
-    local canary_window_uses="${_INTERSPECT_CANARY_WINDOW_USES:-20}"
-    local canary_expires_at
-    canary_expires_at=$(date -u -d "+${_INTERSPECT_CANARY_WINDOW_DAYS:-14} days" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
-        || date -u -v+"${_INTERSPECT_CANARY_WINDOW_DAYS:-14}"d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)
-
-    local canary_json="null"
-    if [[ -n "$canary_expires_at" ]]; then
-        canary_json=$(jq -n \
-            --arg status "active" \
-            --argjson window_uses "$canary_window_uses" \
-            --arg expires_at "$canary_expires_at" \
-            '{status:$status,window_uses:$window_uses,expires_at:$expires_at}')
-    fi
-
-    # 5. Build new override using jq --arg (no shell interpolation)
+    # 4. Build new override using jq --arg (no shell interpolation)
     local scope_arg="null"
     [[ -n "$scope_json" ]] && scope_arg="$scope_json"
 
@@ -1618,16 +1630,15 @@ _interspect_apply_override_locked() {
         --arg created "$created" \
         --arg created_by "$created_by" \
         --argjson confidence "$confidence" \
-        --argjson canary "$canary_json" \
         --argjson scope "$scope_arg" \
-        '{agent:$agent,action:$action,reason:$reason,evidence_ids:$evidence_ids,created:$created,created_by:$created_by,confidence:$confidence} + (if $canary != null then {canary:$canary} else {} end) + (if $scope != null then {scope:$scope} else {} end)')
+        '{agent:$agent,action:$action,reason:$reason,evidence_ids:$evidence_ids,created:$created,created_by:$created_by,confidence:$confidence} + (if $scope != null then {scope:$scope} else {} end)')
 
-    # 6. Merge (unique_by deduplicates, last write wins for metadata)
+    # 5. Merge (replaces any earlier entry for this agent)
     local merged
     merged=$(echo "$current" | jq --argjson override "$new_override" \
-        '.overrides = (.overrides + [$override] | unique_by(.agent))')
+        '.overrides = ([.overrides[] | select(.agent != $override.agent)] + [$override] | sort_by(.agent))')
 
-    # 7. Atomic write (temp + rename)
+    # 6. Atomic write (temp + rename)
     mkdir -p "$(dirname "$fullpath")" 2>/dev/null || true
     local tmpfile="${fullpath}.tmp.$$"
     echo "$merged" | jq '.' > "$tmpfile"
@@ -1639,7 +1650,7 @@ _interspect_apply_override_locked() {
     fi
     mv "$tmpfile" "$fullpath"
 
-    # 8. Git add + commit (using _interspect_git -C and -F for commit message — no cwd side effect or injection)
+    # 7. Git add + commit (using _interspect_git -C and -F for commit message — no cwd side effect or injection)
     _interspect_git -C "$root" add "$filepath"
     if ! _interspect_git -C "$root" commit --no-verify -F "$commit_msg_file"; then
         # Rollback: unstage THEN restore working tree
@@ -1652,42 +1663,23 @@ _interspect_apply_override_locked() {
     local commit_sha
     commit_sha=$(_interspect_git -C "$root" rev-parse HEAD)
 
-    # 9. DB inserts INSIDE flock (atomicity with git commit)
+    # 8. DB inserts INSIDE flock (atomicity with git commit)
     escaped_reason=$(_interspect_sql_escape "$reason")
 
-    # Only insert modification + canary for genuinely NEW overrides
+    # Only insert a modification for genuinely NEW overrides. Automatic canary
+    # monitoring is frozen, so no canary is started.
     if (( is_new == 1 )); then
         local ts
         ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-        # Check for overlapping canaries (cohort-scoped overlap blocking)
-        local overlap_result
-        overlap_result=$(_interspect_check_canary_overlap "$agent" "") || true
-        case "${overlap_result%%|*}" in
-            BLOCK)
-                echo "ERROR: ${overlap_result#*|}" >&2
-                return 1
-                ;;
-            WARN)
-                echo "WARN: ${overlap_result#*|}" >&2
-                ;;
-            OK) ;;
-            *)
-                echo "WARN: Overlap check returned unexpected result: ${overlap_result}" >&2
-                ;;
-        esac
-
         # Modification record (confidence from evidence computation above)
         _interspect_sqlite_write "$db" "INSERT INTO modifications (group_id, ts, tier, mod_type, target_file, commit_sha, confidence, evidence_summary, status)
             VALUES ('${escaped_agent}', '${ts}', 'persistent', 'routing', '${filepath}', '${commit_sha}', ${confidence}, '${escaped_reason}', 'applied');"
-
-        # Canary record — baseline + INSERT (agent-scoped)
-        _interspect_create_canary_record "$db" "$filepath" "$escaped_agent" "$commit_sha" "$ts" "$agent" "$agent"
     else
-        echo "INFO: Metadata updated for existing override. No new canary." >&2
+        echo "INFO: Metadata updated for existing override." >&2
     fi
 
-    # 10. Output commit SHA (last line, captured by caller)
+    # 9. Output commit SHA (last line, captured by caller)
     echo "$commit_sha"
 }
 
@@ -3112,6 +3104,9 @@ _interspect_consume_interlab_mutations() {
          LIMIT 100;" 2>/dev/null) || return 0
     [[ -z "$rows" || "$rows" == "[]" ]] && return 0
 
+    # Without the guard a repeat could be recorded, so leave the cursor alone.
+    _interspect_ensure_mutation_guard "${_INTERSPECT_DB:-$(_interspect_db_path)}" || return 0
+
     local max_id="$since_id"
     # Walk each row as a compact JSON object emitted one-per-line by jq.
     while IFS= read -r row; do
@@ -3136,13 +3131,25 @@ _interspect_consume_interlab_mutations() {
             --argjson mutation_id "$mid" \
             '{mutation_id:$mutation_id,hypothesis:$hypothesis,quality_signal:$quality,campaign_id:$campaign,created_at:$created}' \
             2>/dev/null) || continue
+        # Too long to be stored whole: lead with a checksum of the full result.
+        # Shorter results keep the format that older clients write.
+        if [[ "${#context}" -gt 500 ]]; then
+            local checksum
+            checksum=$(printf '%s' "$context" | cksum | tr ' ' '-') || continue
+            context=$(printf '%s' "$context" | jq --arg checksum "$checksum" \
+                '{mutation_id,result_checksum:$checksum} + .' 2>/dev/null) || continue
+        fi
 
         # source_kind=pattern (10th arg): a mutation is a pattern, not an agent.
-        _interspect_insert_evidence \
+        # On failure keep the cursor on it: the next session retries, and later
+        # results wait rather than this one being lost.
+        if ! _interspect_insert_evidence \
             "$session_id" "interlab:${task_type}" "mutation_best" \
             "" "$context" "interspect-interlab-mutation" \
-            "$mid" "mutations" "" "pattern" \
-            2>/dev/null || true
+            "$mid" "mutations" "" "pattern" 2>/dev/null; then
+            echo "WARN: interlab result ${mid} could not be stored; the import waits there until it can." >&2
+            break
+        fi
 
         if [[ "$mid" -gt "$max_id" ]]; then
             max_id="$mid"
@@ -3474,7 +3481,7 @@ _interspect_insert_evidence() {
     local e_source_table="${source_table//\'/\'\'}"
     local e_raw_override_reason="${raw_override_reason//\'/\'\'}"
     local e_source_kind="${source_kind//\'/\'\'}"
-    _interspect_sqlite_write "$db" "INSERT INTO evidence (ts, session_id, seq, source, source_version, event, override_reason, context, project, project_lang, project_type, source_event_id, source_table, raw_override_reason, quarantine_until, source_kind) VALUES ('${ts}', '${e_session}', ${seq}, '${e_source}', '${e_version}', '${e_event}', '${e_reason}', '${e_context}', '${e_project}', NULL, NULL, NULLIF('${e_source_event_id}',''), NULLIF('${e_source_table}',''), NULLIF('${e_raw_override_reason}',''), ${quarantine_until}, '${e_source_kind}');"
+    _interspect_sqlite_write "$db" "INSERT INTO evidence (ts, session_id, seq, source, source_version, event, override_reason, context, project, project_lang, project_type, source_event_id, source_table, raw_override_reason, quarantine_until, source_kind) VALUES ('${ts}', '${e_session}', ${seq}, '${e_source}', '${e_version}', '${e_event}', '${e_reason}', '${e_context}', '${e_project}', NULL, NULL, NULLIF('${e_source_event_id}',''), NULLIF('${e_source_table}',''), NULLIF('${e_raw_override_reason}',''), ${quarantine_until}, '${e_source_kind}');" || return $?
 
     # Moat play: emit a signed receipt for routing-override
     # applications. Opt-in + fail-open; proposal & canary paths are a separate

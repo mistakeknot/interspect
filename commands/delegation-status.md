@@ -146,7 +146,7 @@ if [[ -n "$CALIB_FILE" && -f "$CALIB_FILE" ]]; then
     echo "Last generated:   $CALIB_DATE"
 else
     echo "Calibration file: not found"
-    echo "Run /interspect:calibrate to generate."
+    echo "Calibration is frozen, so none will be generated."
 fi
 
 echo ""
@@ -198,6 +198,6 @@ if [[ -n "$PE" && -f "$PE" ]]; then
   jq -r '"Overall: " + (.overall_pass_rate|tostring) + " (n=" + (.total|tostring) + ", min_n=" + (.min_n|tostring) + ")"' "$PE"
   jq -r '.cells | to_entries[] | .key + "  n=" + (.value.n|tostring) + "  pass=" + (.value.weighted_pass_rate|tostring) + "  escalated=" + (.value.escalated|tostring)' "$PE"
 else
-  echo "No plan-execution calibration yet — run /interspect:calibrate after quality-gates has recorded plan_execution_outcome evidence."
+  echo "No plan-execution calibration yet — calibration is frozen, so none will be generated."
 fi
 ```
