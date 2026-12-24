@@ -71,32 +71,22 @@ quarter is the intended cadence).
 
 Exit codes:
 - `0` — STABLE (or BOOTSTRAP if no historical snapshot is old enough)
-- `1` — error (no current calibration; run `/interspect:calibrate` first)
+- `1` — error (no stored calibration; calibration is frozen, so none will be created)
 - `2` — DRIFT DETECTED (suitable for cron/CI to alert on)
 
 ## Bootstrap behavior
 
 If `.clavain/interspect/calibration-history/` contains no snapshot
 older than `--window-days`, the report is generated with verdict
-`BOOTSTRAP` and exit 0. The audit becomes useful once enough
-calibration history has accumulated.
+`BOOTSTRAP` and exit 0. Calibration is frozen, so no further
+history will accumulate.
 
-Snapshots are created automatically by `_interspect_write_routing_calibration`
-in `hooks/lib-interspect.sh` — every time `/interspect:calibrate` runs,
-the resulting JSON is copied into the history directory with a
-timestamped filename. Snapshots older than 1 year are pruned.
+Stored snapshots were written by `_interspect_write_routing_calibration`
+in `hooks/lib-interspect.sh`. Nothing calls it now, so the audit compares
+stored results only and no snapshot is added or pruned.
 
 ## Scheduling
 
-For quarterly automation, install a one-line scheduled task:
-
-```bash
-# Via mk's scheduled-tasks MCP (preferred — see /schedule skill)
-/schedule "0 9 1 */3 *" "python3 ~/projects/Sylveste/interverse/interspect/scripts/calibrate-audit.py --repo-root=~/projects/Sylveste"
-
-# Or via cron directly
-echo '0 9 1 */3 * cd ~/projects/Sylveste && python3 interverse/interspect/scripts/calibrate-audit.py --repo-root=$(pwd) > /tmp/interspect-audit.log 2>&1' | crontab -
-```
-
-The audit is read-only (snapshots are made by `/interspect:calibrate`,
-not by this command), so it's safe to run at any frequency.
+There is nothing new to audit while calibration is frozen, so do not schedule
+this now. A run adds a consensus-trend record and writes its report; with no
+calibration stored it may still add the record before it stops.

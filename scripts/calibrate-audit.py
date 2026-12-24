@@ -442,7 +442,7 @@ def main() -> int:
     if current is None:
         print(
             f"calibrate-audit: no current calibration at {current_path} — "
-            "run /interspect:calibrate first",
+            "calibration is frozen, so there is nothing to audit",
             file=sys.stderr,
         )
         return 1

@@ -127,23 +127,6 @@ def test_h2_effectiveness_excludes_held_current_and_prior(db):
     assert report['agents'][0]['total_corrections'] == 0
 
 
-@pytest.mark.parametrize('document,marker', [
-    ('interspect-propose.md', 'CONTEXTS='), ('interspect-propose.md', 'EVIDENCE_IDS='),
-    ('interspect-tune.md', 'CORRECTION_COUNT='),
-    ('interspect-propose.md', 'sqlite3 -separator'), ('interspect-approve.md', 'sqlite3 -separator')])
-def test_h2_command_readers_execute_eligible_sql(db, document, marker):
-    assert cli(db, 'insert', row(context='{"low_confidence":true}')).returncode == 0
-    doc = (ROOT / 'commands' / document).read_text()
-    line = next(line for line in doc.splitlines() if line.startswith(marker))
-    # Execute the shipped query, not a test-side approximation of its predicate.
-    script = 'DB="$_INTERSPECT_DB"; agent=fd-a; escaped=fd-a; TARGET=fd-a; ' + line
-    if '=' in marker:
-        script += '; printf "%s" "$' + marker[:-1] + '"'
-    result = shell(db, script)
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == ('0' if marker == 'CORRECTION_COUNT=' else '')
-
-
 @pytest.mark.parametrize('context', [
     '{"low_confidence":true,"finding_id":"p0-1","review_id":"run"}',
     '{', '', 'null', '[]', '{"low_confidence":1}', '{"low_confidence":"true"}',

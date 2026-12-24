@@ -110,10 +110,10 @@ if ! _interspect_validate_agent_name "$AGENT"; then
 fi
 ```
 
-Check if already excluded:
+Check if already excluded (a waiting proposal does not count; excluding replaces it):
 
 ```bash
-if _interspect_override_exists "$AGENT"; then
+if _interspect_override_exists "$AGENT" exclude; then
     echo "${AGENT} is already excluded. Run /interspect:interspect-status to see overrides."
     # Stop here
 fi
@@ -200,7 +200,7 @@ Excluded **{AGENT}** from flux-drive reviews.
 - Scope: {global | file patterns | domain}
 - Created by: human (manual override)
 
-Canary monitoring active. Run `/interspect:interspect-status` after 5-10 sessions to verify.
+Its effect is not monitored automatically.
 To undo: `/interspect:interspect-revert {AGENT}`
 
 > Manual overrides bypass evidence requirements. Interspect will still collect evidence for this agent — if the evidence later shows the agent is useful, `/interspect:interspect-status` will note the discrepancy.

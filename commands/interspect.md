@@ -7,7 +7,7 @@ description: Analyze Interspect evidence — detect patterns, classify by counti
 
 Main analysis command. Queries the evidence store, detects patterns, classifies by counting-rule thresholds, and presents a structured report.
 
-**Phase 2: Evidence + Proposals** — routing overrides can be proposed and applied via `/interspect:interspect-propose`.
+**Reviewer picking is frozen.** This command reports evidence only. Nothing proposes or applies an exclusion; make one by hand with `/interspect:interspect-override`.
 
 ## Locate Library
 
@@ -85,16 +85,15 @@ Present the analysis as:
 ```
 ## Interspect Analysis Report
 
-**Phase 2: Evidence + Proposals** — routing overrides available via `/interspect:interspect-propose`.
+Reviewer picking is frozen: these patterns are information only.
 
-### Ready Patterns (eligible for Phase 2 proposals)
+### Ready Patterns (evidence threshold met)
 
 | Agent | Event | Reason | Events | Sessions | Projects | Status |
 |-------|-------|--------|--------|----------|----------|--------|
 {ready patterns}
 
-> These patterns have sufficient evidence for a modification proposal.
-> In Phase 2, each would generate an overlay or routing adjustment.
+> These patterns met the evidence threshold. Nothing acts on them automatically.
 
 ### Growing Patterns (approaching threshold)
 
@@ -131,11 +130,11 @@ After showing the analysis report, check for routing-eligible patterns and displ
 2. Display a footer (DO NOT present proposals or AskUserQuestion from this command):
 
 If routing-eligible patterns exist:
-> "N pattern(s) eligible for routing overrides. Run `/interspect:interspect-propose` to review exclusion proposals."
+> "N pattern(s) met the threshold for an exclusion. Review the evidence with `/interspect:interspect-evidence <agent>`; exclude by hand with `/interspect:interspect-override <agent>`."
 
 Progress display for growing patterns:
 - "fd-game-design: 3/5 events, 2/3 sessions (needs 1 more session)"
-- "Keep using `/interspect:interspect-correction` when this agent is wrong. Or exclude manually via hand-editing `.claude/routing-overrides.json`."
+- "Keep using `/interspect:interspect-correction` when this agent is wrong. Or exclude it by hand with `/interspect:interspect-override`."
 
 ## Edge Cases
 

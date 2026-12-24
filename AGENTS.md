@@ -23,11 +23,13 @@ scripts/bump-version.sh <version>   # bump, commit, push, publish
 
 ## Overview
 
-**interspect** is an agent performance profiler and routing optimizer — a Clavain companion plugin. Collects evidence about flux-drive agent accuracy, proposes routing overrides for underperforming agents, and monitors canary periods.
+**interspect** is an evidence recorder for flux-drive reviewers — a Clavain companion plugin. Collects evidence about agent accuracy, reports it, and applies exclusions made by hand.
+
+**Reviewer picking is frozen: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session.** The library functions behind those steps remain callable for existing consumers; no hook or command here calls them.
 
 **Problem:** Flux-drive agents have variable quality per domain. Bad routing wastes tokens and produces poor reviews. No evidence-based way to tune agent selection.
 
-**Solution:** Three hooks collect evidence passively. 18 commands provide analysis, override management, and canary monitoring. Evidence stored in SQLite; routing overrides written to `.claude/routing-overrides.json`.
+**Solution:** Three hooks collect evidence passively. 18 commands provide analysis, manual exclusions and diagnostics (five are frozen notices). Evidence stored in SQLite; routing overrides written to `.claude/routing-overrides.json`.
 
 **Plugin Type:** Claude Code command + hook plugin (Clavain companion)
 **Current Version:** see `.claude-plugin/plugin.json` (this line used to hardcode a version and rotted 18 releases behind)
@@ -43,24 +45,24 @@ interspect/
 │   ├── interspect-status.md      # Overview — sessions, evidence, canaries
 │   ├── interspect-evidence.md    # Detailed agent evidence view
 │   ├── interspect-correction.md  # Record manual correction event
-│   ├── interspect-propose.md     # Propose routing override from patterns
+│   ├── interspect-propose.md     # Frozen notice
 │   ├── interspect-override.md    # Apply routing override directly
 │   ├── interspect-revert.md      # Revert override or disable overlays
-│   ├── interspect-approve.md     # Approve pending modification
+│   ├── interspect-approve.md     # Frozen notice
 │   ├── interspect-health.md      # Signal diagnostics
-│   ├── interspect-tune.md        # Prompt/CLAUDE.md/skill overlay generation
+│   ├── interspect-tune.md        # Frozen notice
 │   ├── interspect-effectiveness.md  # Routing effectiveness metrics
 │   ├── interspect-reset.md       # Nuclear reset
-│   ├── calibrate.md              # Compute agent scores + delegation stats
+│   ├── calibrate.md              # Frozen notice
 │   ├── calibrate-audit.md        # Calibration drift self-audit
 │   ├── delegation-status.md      # Delegation routing status
-│   ├── interspect-enable-autonomy.md
+│   ├── interspect-enable-autonomy.md   # Frozen notice
 │   ├── interspect-disable-autonomy.md
-│   └── interspect-unblock.md     # Unblock stalled modification
+│   └── interspect-unblock.md     # Remove a blacklist entry
 ├── hooks/
 │   ├── hooks.json                # SessionStart + PostToolUse(Task) + Stop
 │   ├── lib-interspect.sh         # Core library (114KB monolith)
-│   ├── interspect-session.sh     # SessionStart: record, consume kernel events, canary check
+│   ├── interspect-session.sh     # SessionStart: record, consume kernel events, show exclusions and stored alerts
 │   ├── interspect-evidence.sh    # PostToolUse: record evidence on Task tool use
 │   └── interspect-session-end.sh # Stop: close session record
 ├── scripts/
@@ -90,12 +92,12 @@ runtime — demoting them would break the nudge.
 | Command | Purpose | Nudged by |
 |---------|---------|-----------|
 | `/interspect:interspect` | Analyze evidence — detect patterns, classify by counting-rule thresholds | main entry |
-| `/interspect:interspect-status` | Overview — session counts, evidence stats, active canaries, modifications | canary alert (SessionStart) |
+| `/interspect:interspect-status` | Overview — session counts, evidence stats, stored canaries, modifications | canary alert (SessionStart) |
 | `/interspect:interspect-revert` | Revert a routing override, an agent overlay, or a tool remediation | canary alert (SessionStart) |
-| `/interspect:interspect-approve` | Promote pending proposals to active routing overrides | pending-proposal summary |
-| `/interspect:interspect-propose` | Detect routing-eligible patterns and propose agent exclusions | `lib-interspect.sh` |
+| `/interspect:interspect-approve` | Frozen; says so and does nothing | pending-proposal summary |
+| `/interspect:interspect-propose` | Frozen; says so and does nothing | `lib-interspect.sh` |
 | `/interspect:interspect-correction` | Record that an agent got something wrong | interflux `flux-engine` skill |
-| `/interspect:calibrate` | Compute agent scores and delegation stats; write routing + delegation calibration | `fd-eval-calibration-metrics` |
+| `/interspect:calibrate` | Frozen; says so and does nothing | `fd-eval-calibration-metrics` |
 
 ### User-invocable only (11) ⌨
 
@@ -104,14 +106,14 @@ them mid-task.
 
 | Command | Purpose |
 |---------|---------|
-| `/interspect:interspect-tune` ⌨ | Generate a prompt tuning overlay for an agent, a CLAUDE.md remediation for a tool source, or a skill overlay |
+| `/interspect:interspect-tune` ⌨ | Frozen; says so and does nothing |
 | `/interspect:interspect-effectiveness` ⌨ | Routing effectiveness — override rate trends, per-agent impact, recommendations |
 | `/interspect:interspect-evidence` ⌨ | Detailed evidence for one agent — event breakdown, timeline, recent events |
 | `/interspect:interspect-health` ⌨ | Signal collection diagnostics — evidence channels, dark sessions, DB health |
 | `/interspect:interspect-override` ⌨ | Manually exclude an agent from flux-drive triage, bypassing evidence requirements |
 | `/interspect:interspect-unblock` ⌨ | Remove a pattern from the routing override blacklist |
-| `/interspect:interspect-enable-autonomy` ⌨ | Enable autonomous mode — low/medium-risk overrides auto-apply with canary monitoring |
-| `/interspect:interspect-disable-autonomy` ⌨ | Disable autonomous mode — all overrides require explicit approval |
+| `/interspect:interspect-enable-autonomy` ⌨ | Frozen; says so and does nothing |
+| `/interspect:interspect-disable-autonomy` ⌨ | Clear the stored autonomy setting; optionally revert all exclusions |
 | `/interspect:interspect-reset` ⌨ | Nuclear reset — revert all active modifications, clear evidence, archive data |
 | `/interspect:calibrate-audit` ⌨ | Self-audit calibration — compare current ranking vs an N-day-old snapshot, flag drift |
 | `/interspect:delegation-status` ⌨ | Delegation routing status — pass rates, recent outcomes, calibration state |
@@ -120,7 +122,7 @@ them mid-task.
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `interspect-session.sh` | SessionStart | Record session, consume kernel events, check canary alerts |
+| `interspect-session.sh` | SessionStart | Record session, consume kernel events, show exclusions and stored canary alerts |
 | `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
 | `interspect-session-end.sh` | Stop | Close session record |
 
@@ -170,10 +172,10 @@ Python scripts.
 
 ## Canary Monitoring
 
-When a routing override is applied, it enters a canary period:
-- **Window:** 20 uses over 14 days
-- **Alert threshold:** 20% regression
-- SessionStart hook injects `additionalContext` warning if canary alerts exist
+Frozen. Applying an override no longer creates a canary, and no hook or command
+samples or judges stored ones. As built, a canary covered 20 uses over 14 days
+with a 20% regression threshold. The SessionStart hook still warns about an alert
+that was already stored.
 
 Skill overlays carry their own canary (`skill_canary_samples`, keyed by the
 applying `modifications.id`): the trigger is **any single signal regressing >20% AND
@@ -195,8 +197,8 @@ Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 → `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override. The canary tables and helpers exist, but no hook or command ever sampled or evaluated them, so nothing was promoted or reverted automatically.
 
 - **Signal→goal mapping:** `tokens→speed`, `error→precision`, `no_redirect→precision` (0.5×), `bead_close→completeness`.
-- **Per-action autonomy:** `tighten_description` / `when_to_use_add` auto-apply under `/interspect:interspect-enable-autonomy`; `skill_md_body_rewrite` / `availability` are propose-only (safe-list in `skill-autonomy-policy.json`).
-- All `/interspect:{tune,propose,approve,revert,status,effectiveness,health}` accept `--source-kind=skill`.
+- **Per-action autonomy:** `tighten_description` / `when_to_use_add` were built to auto-apply under autonomy (now frozen); `skill_md_body_rewrite` / `availability` are propose-only (safe-list in `skill-autonomy-policy.json`).
+- `/interspect:{revert,status,effectiveness,health}` accept `--source-kind=skill`.
 - Optional `intermesh.route.v1` receipts enter the same evidence table as `event='skill_route'` decision rows. They carry no synthetic success signal; `route_id` is retained for later outcome attachment.
 
 ## Data Storage
@@ -317,11 +319,11 @@ an override or overlay also closes its `needs_review` canaries, and
 `/interspect:interspect-status` reports them as invalidated (not "collecting").
 `calibrate-audit.py` `defect_escape_rate` uses `skill_signal_eligible_sql`, so
 signals tied to ineligible, quarantined or missing invocations never count.
-`interspect-status`, `-propose`, `-approve` and `-tune` stop with an error when
+`interspect-status` stops with an error when
 `_interspect_ensure_db` (including the gate migration) fails, before any decision
-read or canary evaluation. Migration reconciles the validated
+read. Migration reconciles the validated
 `FLUX_ROUTING_OVERRIDES_PATH` (default `.claude/routing-overrides.json`) and fails
-on an unsafe path. Tool-mode tuning validates `$TARGET` and SQL-escapes it.
+on an unsafe path.
 
 Finished-session agent sampling deliberately ignores ordinary time quarantine
 (48 hours by default), while excluding held low-confidence findings. Other

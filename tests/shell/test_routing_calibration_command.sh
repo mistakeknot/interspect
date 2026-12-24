@@ -26,7 +26,9 @@ assert_eq() {
 run_command() {
     local project_dir="$1"
     set +e
-    CLAUDE_PROJECT_DIR="$project_dir" bash "$COMMAND" >/dev/null 2>&1
+    # Running the script directly is frozen; call its function in a fresh shell.
+    CLAUDE_PROJECT_DIR="$project_dir" bash -c 'source "$1" && interspect_write_routing_calibration_main' \
+        _ "$COMMAND" >/dev/null 2>&1
     local status=$?
     set -e
     printf '%s\n' "$status"

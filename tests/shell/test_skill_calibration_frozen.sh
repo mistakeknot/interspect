@@ -55,12 +55,7 @@ echo '{"session_id":"s1","tool_name":"Task","tool_input":{"subagent_type":"rev",
 assert_eq "tool hook succeeds on an agent call" "$?" "0"
 echo '{"session_id":"s1"}' | hook interspect-session-end.sh
 assert_eq "session end succeeds" "$?" "0"
-calibrate=$(awk '/^```bash$/{on=1;next} /^```$/{on=0} on' "$SRC_DIR/commands/calibrate.md")
-# It stops early on an empty database; ignore that so every step runs.
-bash -c "exit() { :; }
-$calibrate
-echo reached-the-end" >"$TEST_DIR/calibrate.out" 2>&1
-assert_eq "every step of the calibrate command ran" "$(tail -1 "$TEST_DIR/calibrate.out")" "reached-the-end"
+assert_eq "the calibrate command has no steps to run" "$(grep -c '```' "$SRC_DIR/commands/calibrate.md")" "0"
 sleep 3
 assert_eq "no skill script was started" "$(sort -u "$LOG" 2>/dev/null | tr '\n' ' ')" ""
 

@@ -1,6 +1,8 @@
 # interspect
 
-Agent performance profiler and routing optimizer for Claude Code. Collects evidence about flux-drive agent accuracy, proposes routing overrides for underperforming agents, and monitors canary periods. Clavain companion plugin.
+Evidence recorder for flux-drive reviewers in Claude Code. Collects evidence about agent accuracy, reports it, and lets you exclude an agent by hand. Clavain companion plugin.
+
+> Reviewer picking is **frozen**: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session. Exclusions you made stay in force, stored data stays, and manual corrections still work.
 
 ## Installation
 
@@ -21,19 +23,18 @@ claude plugin update interspect@interagency-marketplace
 /interspect:interspect-correction   # Record a manual correction event
 
 # Routing overrides
-/interspect:interspect-propose      # Propose routing override from ready patterns
-/interspect:interspect-override     # Apply override directly
+/interspect:interspect-override     # Exclude an agent by hand
 /interspect:interspect-revert       # Revert override or disable overlays
-/interspect:interspect-approve      # Approve pending modification
 
 # Diagnostics
 /interspect:interspect-health       # Signal diagnostics
-/interspect:interspect-enable-autonomy   # Enable autonomous mode
-/interspect:interspect-disable-autonomy  # Disable autonomous mode
-/interspect:interspect-unblock      # Unblock stalled modification
+/interspect:interspect-disable-autonomy  # Clear the stored autonomy setting, or revert all exclusions
+/interspect:interspect-unblock      # Remove a blacklist entry
+
+# Frozen: these only say so
+# /interspect:calibrate, and /interspect:interspect-{propose,approve,tune,enable-autonomy}
 
 # Skill calibration, frozen: stored data only (add --source-kind=skill to most commands)
-/interspect:interspect-tune --source-kind=skill <plugin>:<skill>   # Generate a skill overlay
 /interspect:interspect-status --source-kind=skill                  # Skill calibration view
 /interspect:interspect-health --source-kind=skill                  # Skill signal coverage
 ```
@@ -41,24 +42,18 @@ claude plugin update interspect@interagency-marketplace
 ## How It Works
 
 Three hooks collect evidence passively:
-- **SessionStart** — records session, consumes kernel events, checks canary alerts
+- **SessionStart** — records session, consumes kernel events, lists current exclusions and any stored canary alert
 - **PostToolUse** — records evidence when Task tool is used
 - **Stop** — closes session record
 
-Evidence accumulates in SQLite (`.clavain/interspect/interspect.db`). When patterns reach counting-rule thresholds, routing overrides can be proposed and applied. Applied overrides enter a canary period (20 uses over 14 days, 20% regression threshold).
+Evidence accumulates in SQLite (`.clavain/interspect/interspect.db`). `/interspect` reports patterns that reach the counting-rule thresholds, but nothing acts on them. An exclusion made by hand stays until you revert it; its effect is not monitored.
 
 ### SessionEnd routing calibration
 
-Clavain calls one authoritative writer after evidence collection:
-
-```bash
-bash scripts/write-routing-calibration.sh
-```
-
-The exit contract is `0` when the routing artifact was updated, `2` for a
-valid no-op with no scoreable evidence, and `1` for a hard failure. The general
-`_interspect_auto_calibrate` helper deliberately does not write the routing
-artifact, preventing duplicate writes in one SessionEnd sequence.
+Frozen. Clavain still calls `scripts/write-routing-calibration.sh` when a session
+ends; it now exits `2` (a valid no-op) without opening the evidence store or
+changing the routing calibration file. A calibration file that already exists is
+left as it is, and its readers keep using it.
 
 ## Skill Calibration
 
@@ -86,7 +81,7 @@ the Interspect database or calibration artifacts.
 
 ## Architecture
 
-- **12 commands** — analysis, override management, canary monitoring, diagnostics
+- **18 commands** — analysis, manual exclusions, diagnostics; five are frozen
 - **3 hooks** — passive evidence collection (SessionStart, PostToolUse, Stop)
 - **1 core library** — `hooks/lib-interspect.sh` (sourced by all commands and hooks)
 - **SQLite storage** — per-project evidence database
