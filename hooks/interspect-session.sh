@@ -37,9 +37,11 @@ TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 E_SID="${SESSION_ID//\'/\'\'}"
 E_PROJECT="${PROJECT//\'/\'\'}"
 
-sqlite3 "$_INTERSPECT_DB" \
+# Another session may be writing: wait and retry. Hook output reaches the model,
+# so discard stdout.
+_interspect_sqlite_write "$_INTERSPECT_DB" \
     "INSERT OR IGNORE INTO sessions (session_id, start_ts, project) VALUES ('${E_SID}', '${TS}', '${E_PROJECT}');" \
-    2>/dev/null || true
+    >/dev/null || true
 
 # Resolve active ic run for this project (fail-open)
 RUN_ID=""
@@ -50,9 +52,9 @@ fi
 # Store run_id if available (UPDATE is harmless if empty)
 if [[ -n "$RUN_ID" ]]; then
     E_RUN_ID="${RUN_ID//\'/\'\'}"
-    sqlite3 "$_INTERSPECT_DB" \
+    _interspect_sqlite_write "$_INTERSPECT_DB" \
         "UPDATE sessions SET run_id = '${E_RUN_ID}' WHERE session_id = '${E_SID}';" \
-        2>/dev/null || true
+        >/dev/null || true
 fi
 
 # Consume kernel events (catch up since last session)

@@ -3107,6 +3107,20 @@ _interspect_consume_interlab_mutations() {
          LIMIT 100;" 2>/dev/null) || return 0
     [[ -z "$rows" || "$rows" == "[]" ]] && return 0
 
+    # The mutation store is shared, but each kernel keeps its own cursor, so a
+    # client using another kernel can offer a result that is already recorded.
+    # The database refuses the repeat, which also covers older clients. Context
+    # carries the creation time, so a new store that reuses ids is not refused.
+    local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
+    _interspect_sqlite_write "$db" "CREATE TRIGGER IF NOT EXISTS evidence_mutation_once
+        BEFORE INSERT ON evidence WHEN NEW.event = 'mutation_best'
+        BEGIN
+            SELECT RAISE(IGNORE) WHERE EXISTS (
+                SELECT 1 FROM evidence
+                WHERE source_event_id = NEW.source_event_id AND event = NEW.event
+                  AND source = NEW.source AND context = NEW.context);
+        END;" >/dev/null || return 0
+
     local max_id="$since_id"
     # Walk each row as a compact JSON object emitted one-per-line by jq.
     while IFS= read -r row; do

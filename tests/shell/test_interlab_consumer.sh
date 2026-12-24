@@ -144,6 +144,27 @@ INCR_ROWS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'inte
 assert_eq "incremental ingest picked up the new winner (now 3)" "$INCR_ROWS" "3"
 
 echo ""
+echo "=== A client with another kernel does not repeat recorded results ==="
+rm -f "$TEST_DIR"/.clavain/intercore.db*
+kernel init >/dev/null
+_interspect_consume_interlab_mutations "sess-4"
+assert_eq "lost cursor adds no repeats (still 3)" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "3"
+assert_eq "cursor still catches up" "$(kernel state get "$CURSOR_KEY" "global" 2>/dev/null)" "4"
+# An older client inserts directly, without any check of its own.
+COLS="ts, session_id, seq, source, event, context, project, source_event_id, source_kind"
+sqlite3 "$DB" "INSERT INTO evidence ($COLS) SELECT ts, 'old-client', 1, source, event, context, project, source_event_id, source_kind FROM evidence WHERE source LIKE 'interlab:%';"
+assert_eq "older client cannot repeat them either" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "3"
+# A replaced store starts its ids again; those are different results.
+sqlite3 "$INTERLAB_MUTATIONS_DB" "UPDATE mutations SET created_at='2026-07-01T00:00:00Z' WHERE id=1;"
+rm -f "$TEST_DIR"/.clavain/intercore.db*
+kernel init >/dev/null
+_interspect_consume_interlab_mutations "sess-5"
+assert_eq "a different result with a reused id is kept" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "4"
+
+echo ""
 echo "================================"
 echo "PASS: $PASS  FAIL: $FAIL"
 [[ "$FAIL" -eq 0 ]]
