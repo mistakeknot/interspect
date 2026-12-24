@@ -333,7 +333,7 @@ def test_naming_the_project_does_not_change_an_audit_rows_id(tmp_path):
 
 @pytest.mark.parametrize("status,ended,answered", [
     ("deferred", "2026-02-01T00:00:00Z", 0), ("closed", None, 0), ("deferred", None, 0),
-    ("deferred", "2026-03-01T01:00:00+01:00", 0), ("closed", "2026-03-01T01:00:00+01:00", 0),
+    ("deferred", "2026-03-01T02:00:00+01:00", 0), ("closed", "2026-03-01T02:00:00+01:00", 0),
     ("deferred", "2026-03-02T00:00:00Z", 1), ("closed", "2026-03-02T00:00:00Z", 1),
     ("closed", "2026-03-20T00:00:00Z", 0)])
 def test_a_bead_must_end_after_the_call_to_answer_for_it(tmp_path, status, ended, answered):
