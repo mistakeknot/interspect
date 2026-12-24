@@ -7,7 +7,7 @@ description: Analyze Interspect evidence — detect patterns, classify by counti
 
 Main analysis command. Queries the evidence store, detects patterns, classifies by counting-rule thresholds, and presents a structured report.
 
-**Reviewer picking is frozen.** This command reports evidence only. Nothing proposes or applies an exclusion; make one by hand with `/interspect:interspect-override`.
+**Automatic collection and reviewer picking are frozen.** This command reports stored evidence, corrections made by hand and rows other tools write. Nothing proposes or applies an exclusion; make one by hand with `/interspect:interspect-override`.
 
 ## Locate Library
 
@@ -28,7 +28,7 @@ DB=$(_interspect_db_path)
 
 ## Kernel Evidence (dual-read)
 
-Also query the Intercore kernel's `interspect_events` table for corrections that may not yet be in the legacy store:
+Also query the Intercore kernel's `interspect_events` table for its own count of corrections. A manual correction is normally in both stores, so never add this count to the local one:
 
 ```bash
 KERNEL_COUNT=unavailable  # the reason goes to stderr
@@ -43,7 +43,7 @@ fi
 echo "Kernel corrections: $KERNEL_COUNT"
 ```
 
-The kernel consumer (E4.5) materializes kernel events into the legacy DB at session start, so `_interspect_get_classified_patterns` already reflects most kernel data. The dual-read here provides visibility into any events not yet consumed. Report `unavailable` as it is, never as 0.
+Copying kernel events into the legacy DB is frozen, so `_interspect_get_classified_patterns` reflects only events copied before the freeze. This count comes straight from the kernel. Report `unavailable` as it is, never as 0.
 
 ## Pattern Detection & Classification
 
@@ -110,14 +110,13 @@ Reviewer picking is frozen: these patterns are information only.
 ### Evidence Health Summary
 - Total evidence events: {total}
 - Override events: {overrides} ({override_pct}%)
-- Agent dispatch events: {dispatches}
+- Agent dispatch events: {dispatches} (stored history; collection is frozen)
 - Kernel events (interspect_events): {kernel_count} (via `ic interspect query`)
-- Active sessions (last 7d): {recent}
-- Dark sessions: {dark}
+- Stored sessions: {total_sessions} (collection is frozen)
 
 ### Recommendations
-{based on data: suggest running /interspect:interspect-correction if few overrides,
-suggest checking /interspect:interspect-health if evidence collection looks sparse}
+{based on data: suggest running /interspect:interspect-correction if few overrides.
+Few recent events is expected while collection is frozen; do not report it as a fault}
 ```
 
 ## Tier 2: Routing Override Eligibility Summary
@@ -138,6 +137,6 @@ Progress display for growing patterns:
 
 ## Edge Cases
 
-- **Empty database:** Report "No evidence collected yet. Run `/interspect:interspect-correction <agent> <description>` to record your first correction, or wait for evidence hooks to collect data."
-- **Only dispatch events:** Report "Evidence consists only of agent dispatch tracking. Run `/interspect:interspect-correction` to add correction signals for pattern analysis."
+- **Empty database:** Report "No evidence collected yet. Run `/interspect:interspect-correction <agent> <description>` to record your first correction. Nothing is collected automatically."
+- **Only dispatch events:** Report "Evidence consists only of stored agent dispatches. Run `/interspect:interspect-correction` to add correction signals for pattern analysis."
 - **No patterns meeting any threshold:** Report all as emerging, with a note about how many more events/sessions are needed.

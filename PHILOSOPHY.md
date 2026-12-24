@@ -3,6 +3,8 @@
 ## Purpose
 Agent performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy, proposes routing overrides for underperforming agents, and monitors canary periods. Companion plugin for Clavain.
 
+> The loop described here is **frozen**: nothing collects evidence automatically, picks reviewers or monitors canaries. Manual corrections and exclusions still work, and stored data stays.
+
 ## North Star
 Maximize routing accuracy — the right agent fires on the right task at the right cost.
 

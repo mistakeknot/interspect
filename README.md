@@ -1,7 +1,9 @@
 # interspect
 
-Evidence recorder for flux-drive reviewers in Claude Code. Collects evidence about agent accuracy, reports it, and lets you exclude an agent by hand. Clavain companion plugin.
+Evidence store and manual exclusions for flux-drive reviewers in Claude Code. Records corrections you make by hand and evidence other tools write, reports what is stored, and lets you exclude an agent by hand. Clavain companion plugin.
 
+> Automatic collection is **frozen**: no hook records sessions or agent dispatches, or copies kernel events into the store.
+>
 > Reviewer picking is **frozen**: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session. Exclusions you made stay in force, stored data stays, and manual corrections still work.
 
 ## Installation
@@ -16,7 +18,7 @@ claude plugin update interspect@interagency-marketplace
 ```bash
 # Core workflow
 /interspect              # Analyze evidence, detect patterns, report readiness
-/interspect:interspect-status       # Overview — sessions, evidence, canaries
+/interspect:interspect-status       # Overview — stored evidence, canaries, modifications
 /interspect:interspect-evidence     # Detailed agent evidence view
 
 # Corrections
@@ -27,7 +29,7 @@ claude plugin update interspect@interagency-marketplace
 /interspect:interspect-revert       # Revert override or disable overlays
 
 # Diagnostics
-/interspect:interspect-health       # Signal diagnostics
+/interspect:interspect-health       # Evidence store diagnostics
 /interspect:interspect-disable-autonomy  # Clear the stored autonomy setting, or revert all exclusions
 /interspect:interspect-unblock      # Remove a blacklist entry
 
@@ -41,12 +43,9 @@ claude plugin update interspect@interagency-marketplace
 
 ## How It Works
 
-Three hooks collect evidence passively:
-- **SessionStart** — records session, consumes kernel events, lists current exclusions and any stored canary alert
-- **PostToolUse** — records evidence when Task tool is used
-- **Stop** — closes session record
+One hook runs, at **SessionStart**. It creates the evidence store if it is missing, and lists current exclusions and any stored canary alert. It records nothing about the session.
 
-Evidence accumulates in SQLite (`.clavain/interspect/interspect.db`). `/interspect` reports patterns that reach the counting-rule thresholds, but nothing acts on them. An exclusion made by hand stays until you revert it; its effect is not monitored.
+Evidence is kept in SQLite (`.clavain/interspect/interspect.db`). `/interspect` reports patterns that reach the counting-rule thresholds, but nothing acts on them. An exclusion made by hand stays until you revert it; its effect is not monitored.
 
 ### SessionEnd routing calibration
 
@@ -73,7 +72,7 @@ propose-only. Nothing monitors an applied overlay or reverts it automatically. I
 completed Claude skill invocations; `tool-time` keeps its own `events.jsonl`
 untouched.
 
-When Intermesh is installed, the Stop hook also drained
+When Intermesh was installed, the former Stop hook also drained
 `~/.local/state/intermesh/routes.jsonl`. Each `intermesh.route.v1` candidate is
 stored as `skill_route` decision evidence with its `route_id`, but no success
 signal is created until an actual outcome is observed. Intermesh never writes
@@ -82,8 +81,8 @@ the Interspect database or calibration artifacts.
 ## Architecture
 
 - **18 commands** — analysis, manual exclusions, diagnostics; five are frozen
-- **3 hooks** — passive evidence collection (SessionStart, PostToolUse, Stop)
-- **1 core library** — `hooks/lib-interspect.sh` (sourced by all commands and hooks)
+- **1 hook** — SessionStart: creates the store, shows exclusions and stored alerts
+- **1 core library** — `hooks/lib-interspect.sh` (sourced by the commands and the hook)
 - **SQLite storage** — per-project evidence database
 - **Routing overrides** — `.claude/routing-overrides.json` (cross-repo contract)
 

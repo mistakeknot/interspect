@@ -13,7 +13,7 @@
 | Repo | `https://github.com/mistakeknot/interspect` |
 | Namespace | `interspect:` |
 | Manifest | `.claude-plugin/plugin.json` |
-| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 3 hooks (SessionStart + PostToolUse + Stop), 1 script |
+| Components | 0 skills, 18 commands (7 model-invocable, 11 user-only), 0 agents, 1 hook (SessionStart), 1 script |
 | License | MIT |
 
 ### Release workflow
@@ -23,13 +23,15 @@ scripts/bump-version.sh <version>   # bump, commit, push, publish
 
 ## Overview
 
-**interspect** is an evidence recorder for flux-drive reviewers — a Clavain companion plugin. Collects evidence about agent accuracy, reports it, and applies exclusions made by hand.
+**interspect** is an evidence store with manual exclusions for flux-drive reviewers — a Clavain companion plugin. It records corrections made by hand and evidence other tools write, reports what is stored, and applies exclusions made by hand.
+
+**Automatic collection is frozen: no hook records sessions or agent dispatches, or copies kernel events into the store.** Stored rows stay. The library functions that did this remain callable, and `tests/shell/helpers/intake.sh` runs them so they stay covered.
 
 **Reviewer picking is frozen: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session.** The library functions behind those steps remain callable for existing consumers; no hook or command here calls them.
 
 **Problem:** Flux-drive agents have variable quality per domain. Bad routing wastes tokens and produces poor reviews. No evidence-based way to tune agent selection.
 
-**Solution:** Three hooks collect evidence passively. 18 commands provide analysis, manual exclusions and diagnostics (five are frozen notices). Evidence stored in SQLite; routing overrides written to `.claude/routing-overrides.json`.
+**Solution:** Corrections made by hand and rows other tools write are the evidence. 18 commands provide analysis, manual exclusions and diagnostics (five are frozen notices). Evidence stored in SQLite; routing overrides written to `.claude/routing-overrides.json`.
 
 **Plugin Type:** Claude Code command + hook plugin (Clavain companion)
 **Current Version:** see `.claude-plugin/plugin.json` (this line used to hardcode a version and rotted 18 releases behind)
@@ -42,7 +44,7 @@ interspect/
 │   └── plugin.json               # Metadata only (commands/hooks via convention)
 ├── commands/                     # 18 total — see § Commands for the full index
 │   ├── interspect.md             # Main analysis — detect patterns, classify, report
-│   ├── interspect-status.md      # Overview — sessions, evidence, canaries
+│   ├── interspect-status.md      # Overview — stored evidence, canaries, modifications
 │   ├── interspect-evidence.md    # Detailed agent evidence view
 │   ├── interspect-correction.md  # Record manual correction event
 │   ├── interspect-propose.md     # Frozen notice
@@ -51,7 +53,7 @@ interspect/
 │   ├── interspect-approve.md     # Frozen notice
 │   ├── interspect-health.md      # Signal diagnostics
 │   ├── interspect-tune.md        # Frozen notice
-│   ├── interspect-effectiveness.md  # Routing effectiveness metrics
+│   ├── interspect-effectiveness.md  # Stored counts per agent (rates frozen)
 │   ├── interspect-reset.md       # Nuclear reset
 │   ├── calibrate.md              # Frozen notice
 │   ├── calibrate-audit.md        # Calibration drift self-audit
@@ -60,11 +62,9 @@ interspect/
 │   ├── interspect-disable-autonomy.md
 │   └── interspect-unblock.md     # Remove a blacklist entry
 ├── hooks/
-│   ├── hooks.json                # SessionStart + PostToolUse(Task) + Stop
+│   ├── hooks.json                # SessionStart only
 │   ├── lib-interspect.sh         # Core library (114KB monolith)
-│   ├── interspect-session.sh     # SessionStart: record, consume kernel events, show exclusions and stored alerts
-│   ├── interspect-evidence.sh    # PostToolUse: record evidence on Task tool use
-│   └── interspect-session-end.sh # Stop: close session record
+│   └── interspect-session.sh     # SessionStart: create the store, show exclusions and stored alerts
 ├── scripts/
 │   └── bump-version.sh
 ├── CLAUDE.md
@@ -92,7 +92,7 @@ runtime — demoting them would break the nudge.
 | Command | Purpose | Nudged by |
 |---------|---------|-----------|
 | `/interspect:interspect` | Analyze evidence — detect patterns, classify by counting-rule thresholds | main entry |
-| `/interspect:interspect-status` | Overview — session counts, evidence stats, stored canaries, modifications | canary alert (SessionStart) |
+| `/interspect:interspect-status` | Overview — stored evidence and session counts, stored canaries, modifications | canary alert (SessionStart) |
 | `/interspect:interspect-revert` | Revert a routing override, an agent overlay, or a tool remediation | canary alert (SessionStart) |
 | `/interspect:interspect-approve` | Frozen; says so and does nothing | pending-proposal summary |
 | `/interspect:interspect-propose` | Frozen; says so and does nothing | `lib-interspect.sh` |
@@ -107,9 +107,9 @@ them mid-task.
 | Command | Purpose |
 |---------|---------|
 | `/interspect:interspect-tune` ⌨ | Frozen; says so and does nothing |
-| `/interspect:interspect-effectiveness` ⌨ | Routing effectiveness — override rate trends, per-agent impact, recommendations |
+| `/interspect:interspect-effectiveness` ⌨ | Stored correction and dispatch counts per agent; override rates are frozen |
 | `/interspect:interspect-evidence` ⌨ | Detailed evidence for one agent — event breakdown, timeline, recent events |
-| `/interspect:interspect-health` ⌨ | Signal collection diagnostics — evidence channels, dark sessions, DB health |
+| `/interspect:interspect-health` ⌨ | Evidence store diagnostics — manual corrections, stored history, DB health |
 | `/interspect:interspect-override` ⌨ | Manually exclude an agent from flux-drive triage, bypassing evidence requirements |
 | `/interspect:interspect-unblock` ⌨ | Remove a pattern from the routing override blacklist |
 | `/interspect:interspect-enable-autonomy` ⌨ | Frozen; says so and does nothing |
@@ -122,9 +122,9 @@ them mid-task.
 
 | Hook | Event | Purpose |
 |------|-------|---------|
-| `interspect-session.sh` | SessionStart | Record session, consume kernel events, show exclusions and stored canary alerts |
-| `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
-| `interspect-session-end.sh` | Stop | Close session record |
+| `interspect-session.sh` | SessionStart | Create the store if missing, show exclusions and stored canary alerts. Records nothing about the session |
+
+The `PostToolUse` and `Stop` hooks were removed when collection was frozen.
 
 ## Project root
 
@@ -156,8 +156,8 @@ must handle failure without constructing paths such as `/.clavain/...`.
   own `.clavain/intercore.db` gets no kernel reads or cursor changes. A stored
   event position that `ic` could not read pauses all kernel evidence, because `ic`
   would start again from 0 and repeat old events.
-  Hooks do this silently; `/interspect:interspect-status` shows the reason
-  (`_interspect_kernel_report`).
+  `_interspect_kernel_report` prints the reason. No hook or command reads kernel
+  events into the store now; `/interspect` only counts them.
 - **`clavain-cli`:** it works on `$CLAVAIN_DIR/interspect`, so set `CLAVAIN_DIR` to
   the selected project's `.clavain`.
 
@@ -203,7 +203,7 @@ Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 
 ## Data Storage
 
-To store hook evidence outside the project, set `INTERSPECT_PRIVATE_DB` to an
+To store evidence outside the project, set `INTERSPECT_PRIVATE_DB` to an
 absolute database path in an existing, user-owned directory with mode `0700`.
 The directory path must contain no symlink components. Existing database files
 and SQLite sidecars must be owned regular files with one link. New databases
@@ -218,8 +218,7 @@ for override validation. Mode checks do not attest macOS ACLs; the operator
 must provision the directory without additional ACL grants. This redirects
 evidence storage, not project policy, overlays or cross-project discovery.
 Automatic project calibration is skipped in private mode because those
-calibrators assume project-local evidence. Collection and session accounting
-remain active. `INTERSPECT_DB` retains its prior meaning for other companions;
+calibrators assume project-local evidence. `INTERSPECT_DB` retains its prior meaning for other companions;
 this new variable does not intercept it. Resolve macOS temporary paths with
 `realpath` before use. Validation does not protect against concurrent changes
 by the directory owner or writable ancestors.
@@ -237,7 +236,7 @@ an `overlays` directory in the working directory.
 | Tool | Relationship |
 |------|-------------|
 | Clavain | Primary integration — Clavain discovers interspect via `_discover_interspect_plugin()`, sources `lib-interspect.sh` |
-| Intercore | Dual-read from `interspect_events` kernel table via `ic interspect query`; kernel events consumed at session start |
+| Intercore | Dual-read from `interspect_events` kernel table via `ic interspect query`; copying kernel events into the store is frozen |
 | flux-drive agents | The subjects being profiled; routing overrides target flux-drive agent IDs |
 | interpulse | interpulse monitors context pressure; interspect monitors routing quality (complementary) |
 | tool-time | **Boundary:** tool-time continues to own `~/.claude/tool-time/events.jsonl` for its community-comparison flows. Completed Claude skill-invocation signals come from `~/.claude/audit.log`; Interspect never reads or writes tool-time's event log. The two share no storage. |
@@ -345,9 +344,9 @@ Evidence and calibration data (C2) follow intermem's decay model:
 | Data type | Grace period | Decay rate | Hysteresis | Action |
 |-----------|-------------|------------|------------|--------|
 | Evidence records | 90 days | Excluded from analysis after 90d | N/A | Old evidence not counted in pattern detection |
-| Canary windows | 14 days | Window expires after 14d or 20 uses | N/A | Auto-evaluated at expiry |
+| Canary windows | 14 days | Window expires after 14d or 20 uses | N/A | Frozen: never evaluated |
 | Routing overrides | None | Permanent until reverted | N/A | Manual revert via `/interspect:interspect-revert` |
-| Session records | 90 days | Excluded from baseline after 90d | N/A | Old sessions not counted in canary baselines |
+| Session records | 90 days | Excluded from baseline after 90d | N/A | Frozen: no new records. Old sessions not counted in canary baselines |
 
 **Standard pattern:** Grace period → linear exclusion → no hysteresis needed (evidence is append-only, not demotable). Interspect uses a 90-day rolling window rather than per-entry decay because evidence is statistical — individual records don't go "stale," but old aggregate patterns lose relevance.
 

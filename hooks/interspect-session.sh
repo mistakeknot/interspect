@@ -1,77 +1,34 @@
 #!/usr/bin/env bash
-# SessionStart hook: record session start in Interspect evidence store.
+# SessionStart hook: show active exclusions and stored canary alerts.
 #
-# Inserts a row into the sessions table. Silent — no output, no context injection.
-# Runs async alongside the main session-start.sh hook.
+# Automatic collection is frozen: this hook records no session, takes in no kernel
+# events and sweeps no verdicts. It still creates the project's database, because
+# other tools (Clavain's gauge gate, for one) record only into one that exists.
 #
-# Input: Hook JSON on stdin (session_id)
-# Output: None
+# Input: Hook JSON on stdin (session_id; without one, nothing is touched)
+# Output: additionalContext JSON when there is something to show, else nothing
 # Exit: 0 always (fail-open)
 
 set -uo pipefail
 trap 'exit 0' ERR
 
+# Read the input first, so the sender never hits a closed pipe.
+INPUT=$(cat)
+
 # Guard: fail-open if dependencies unavailable
 command -v jq &>/dev/null || exit 0
 command -v sqlite3 &>/dev/null || exit 0
 
-# Read hook input
-INPUT=$(cat)
-
-# Extract session_id
-SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty') || exit 0
-[[ -z "$SESSION_ID" ]] && exit 0
+# Only a real session may create or migrate the database.
+SESSION_ID=$(jq -r '.session_id // empty' <<<"$INPUT" 2>/dev/null) || exit 0
+[[ -n "$SESSION_ID" ]] || exit 0
 
 # Source shared library
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 source "${SCRIPT_DIR}/lib-interspect.sh"
 
-# Ensure DB exists
+# Create the database if this project has none yet
 _interspect_ensure_db || exit 0
-
-# Record session start
-PROJECT=$(_interspect_project_name 2>/dev/null) || PROJECT=""
-TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
-
-# SQL-escape
-E_SID="${SESSION_ID//\'/\'\'}"
-E_PROJECT="${PROJECT//\'/\'\'}"
-
-# Another session may be writing: wait and retry. Hook output reaches the model,
-# so discard stdout.
-_interspect_sqlite_write "$_INTERSPECT_DB" \
-    "INSERT OR IGNORE INTO sessions (session_id, start_ts, project) VALUES ('${E_SID}', '${TS}', '${E_PROJECT}');" \
-    >/dev/null || true
-
-# Resolve active ic run for this project (fail-open)
-RUN_ID=""
-if _interspect_kernel_ready 2>/dev/null; then
-    RUN_ID=$(_interspect_run_id)
-fi
-
-# Store run_id if available (UPDATE is harmless if empty)
-if [[ -n "$RUN_ID" ]]; then
-    E_RUN_ID="${RUN_ID//\'/\'\'}"
-    _interspect_sqlite_write "$_INTERSPECT_DB" \
-        "UPDATE sessions SET run_id = '${E_RUN_ID}' WHERE session_id = '${E_SID}';" \
-        >/dev/null || true
-fi
-
-# Consume kernel events (catch up since last session)
-_interspect_consume_kernel_events "$SESSION_ID" 2>/dev/null || true
-
-# Skill evidence ingest, the skill-signal collectors and skill scoring no longer
-# run automatically: skill calibration is frozen. Stored rows stay readable.
-
-# Classify session source for calibration weighting
-BEAD_ID=$(cat /tmp/interstat-bead-"${SESSION_ID}" 2>/dev/null || echo "")
-SESSION_SOURCE="normal"
-SESSION_SOURCE=$(_interspect_classify_session_source "$BEAD_ID" 2>/dev/null) || true
-_interspect_update_session_source "$SESSION_ID" "$SESSION_SOURCE" 2>/dev/null || true
-
-# Sweep unrecorded verdicts from previous quality-gates runs
-# An empty folder means the selected project's own.
-_interspect_sweep_verdicts "" "$SESSION_ID" 2>/dev/null || true
 
 # Build session-start summary: active overrides + stored canary alerts
 SUMMARY_PARTS=()
@@ -89,13 +46,6 @@ if ROOT=$(_interspect_project_root) && _interspect_validate_overrides_path "$OVE
     fi
 fi
 
-# Evidence stats
-EVIDENCE_COUNT=$(sqlite3 "$_INTERSPECT_DB" "SELECT COUNT(*) FROM evidence;" 2>/dev/null || echo "0")
-SESSION_COUNT=$(sqlite3 "$_INTERSPECT_DB" "SELECT COUNT(*) FROM sessions;" 2>/dev/null || echo "0")
-if (( EVIDENCE_COUNT > 0 )); then
-    SUMMARY_PARTS+=("Interspect: ${EVIDENCE_COUNT} evidence events across ${SESSION_COUNT} sessions.")
-fi
-
 # Canary alerts (highest priority — shown last so it's the final thing read)
 ALERT_COUNT=$(sqlite3 "$_INTERSPECT_DB" "SELECT COUNT(*) FROM canary WHERE status = 'alert';" 2>/dev/null || echo "0")
 if (( ALERT_COUNT > 0 )); then
@@ -107,7 +57,7 @@ fi
 if (( ${#SUMMARY_PARTS[@]} > 0 )); then
     # Join parts with newlines (safe via jq)
     SUMMARY=$(printf '%s\n' "${SUMMARY_PARTS[@]}")
-    jq -n --arg ctx "$SUMMARY" '{"additionalContext":$ctx}'
+    jq -n --arg ctx "$SUMMARY" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}'
 fi
 
 exit 0

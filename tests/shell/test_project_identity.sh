@@ -42,10 +42,13 @@ lib() { # runs a script with the library loaded, with $P as the selected project
         'source "$0/hooks/lib-interspect.sh"; eval "$1"' "$REPO_ROOT" "$1" 2>&1)
 }
 consume() { lib '_interspect_ensure_db; _interspect_consume_kernel_events s1; echo "rc=$?"'; }
-session() {
-    (cd -- "$P" && printf '{"session_id":"%s"}' "$1" | CLAUDE_PROJECT_DIR="${ROOT:-$P}" \
-        bash "$REPO_ROOT/hooks/interspect-session.sh" >/dev/null 2>&1)
+run_with_session() { # script, session id
+    (cd -- "$P" && printf '{"session_id":"%s"}' "$2" | CLAUDE_PROJECT_DIR="${ROOT:-$P}" \
+        bash "$REPO_ROOT/$1" >/dev/null 2>&1)
 }
+hook() { run_with_session hooks/interspect-session.sh "$1"; }
+# The intake steps the session hook ran before collection was frozen.
+session() { run_with_session tests/shell/helpers/intake.sh "$1"; }
 q() { sqlite3 -cmd '.timeout 10000' "$@"; }
 rows() {
     [[ -f "$P/$STATE/interspect.db" ]] || { echo none; return; }
@@ -85,7 +88,7 @@ for how in 'mkdir "$P/.clavain"; ln -s "$OTHER/$STATE" "$P/$STATE"' \
     'mkdir -p "$P/$STATE"; ln -s "$TEST_DIR/holder/made-here" "$P/$STATE/interspect.db"' \
     'mkdir -p "$P/$STATE"; ln -s "$OTHER/file" "$P/$STATE/interspect.db.collect.lock"'; do
     n=$((n + 1)); bare "evidence$n"; eval "$how"
-    session "linked$n"
+    hook "linked$n"; session "linked$n"
     check "no session is recorded elsewhere: $how" \
         "$(q "$OTHER/$STATE/interspect.db" "SELECT COUNT(*) FROM sessions WHERE session_id LIKE 'linked%'")" 0
 done

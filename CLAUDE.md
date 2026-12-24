@@ -4,7 +4,7 @@
 
 ## Overview
 
-Evidence recorder for flux-drive reviewers — 0 skills, 18 commands, 0 agents, 3 hooks, 0 MCP servers. Companion plugin for Clavain. Collects evidence about flux-drive agent accuracy, reports it, and applies exclusions made by hand. Reviewer picking is **frozen**: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session.
+Evidence store and manual exclusions for flux-drive reviewers — 0 skills, 18 commands, 0 agents, 1 hook, 0 MCP servers. Companion plugin for Clavain. Records corrections made by hand and evidence other tools write, reports what is stored, and applies exclusions made by hand. Automatic collection is **frozen**: no hook records sessions or dispatches, or copies kernel events. Reviewer picking is **frozen**: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session.
 
 ## Quick Commands
 

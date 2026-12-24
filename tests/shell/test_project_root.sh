@@ -539,7 +539,8 @@ bad_cmds=$(grep -l 'git rev-parse --show-toplevel' "$REPO_ROOT"/commands/*.md 2>
 assert_eq "no commands/*.md uses bare git rev-parse --show-toplevel" "$bad_cmds" ""
 
 echo "=== 9. Session hook cross-repo isolation and private DB without root ==="
-# 9a. CLAUDE_PROJECT_DIR=repo-a, CWD=repo-b: session recorded in repo-a
+# 9a. CLAUDE_PROJECT_DIR=repo-a, CWD=repo-b: the store used is repo-a's
+rm -rf "$REPO_A/.clavain/interspect" "$REPO_B/.clavain/interspect"
 rc=0
 (
     cd "$REPO_B"
@@ -548,10 +549,10 @@ rc=0
     echo '{"session_id":"sess-hook-a"}' | bash "$REPO_ROOT/hooks/interspect-session.sh"
 ) >/dev/null 2>&1 || rc=$?
 assert_ok "session hook succeeds with CLAUDE_PROJECT_DIR=repo-a and CWD=repo-b" "$rc"
-HOOK_PROJ=$(sqlite3 -cmd ".timeout 10000" "$DB_A" "SELECT project FROM sessions WHERE session_id='sess-hook-a';")
-assert_eq "session hook records repo-a project" "$HOOK_PROJ" "repo-a"
-# Wait briefly for any background subshells spawned by the hook before teardown
-sleep 0.2
+assert_eq "session hook creates repo-a's store and records no session" \
+    "$(sqlite3 -cmd ".timeout 10000" "$REPO_A/.clavain/interspect/interspect.db" "SELECT COUNT(*) FROM sessions;")" "0"
+[[ ! -e "$REPO_B/.clavain/interspect" ]]
+assert_ok "session hook creates nothing in repo-b" "$?"
 
 # 9b. INTERSPECT_PRIVATE_DB with no project root: never passes /nonexistent or records CWD
 PRIV_DIR="$TEST_DIR/priv-state"
@@ -567,8 +568,10 @@ rc=0
 ) >/dev/null 2>&1 || rc=$?
 assert_ok "session hook succeeds with INTERSPECT_PRIVATE_DB and no project root" "$rc"
 if [[ -f "$PRIV_DIR/interspect.db" ]]; then
-    PRIV_PROJ=$(sqlite3 -cmd ".timeout 10000" "$PRIV_DIR/interspect.db" "SELECT project FROM sessions WHERE session_id='priv-no-root';")
-    assert_eq "session hook records empty project (never CWD) when no project root exists" "$PRIV_PROJ" ""
+    assert_eq "session hook records no session when no project root exists" \
+        "$(sqlite3 -cmd ".timeout 10000" "$PRIV_DIR/interspect.db" "SELECT COUNT(*) FROM sessions;")" "0"
+else
+    assert_ok "session hook creates the private database" "1"
 fi
 make_repo() {
     git init -q -b main "$1"
@@ -577,13 +580,14 @@ make_repo() {
     git -C "$1" -c user.name=Test -c user.email=test@example.com commit -qm "$2"
 }
 
-# Reads evidence that the hook's background collectors may be writing.
+# Waits for a writer instead of failing.
 read_db() { sqlite3 -cmd ".timeout 10000" "$1" "$2"; }
 
-# Runs the session hook from folder $1 with CLAUDE_PROJECT_DIR=$2 ("" = unset).
+# Runs the intake steps the session hook ran before collection was frozen, from
+# folder $1 with CLAUDE_PROJECT_DIR=$2 ("" = unset).
 # Extra VAR=value arguments go into its environment. Keeps stderr in $HOOK_ERR.
 HOOK_ERR="$TEST_DIR/hook.err"
-session_hook() {
+intake() {
     local cwd="$1" project="$2" sid="$3"
     shift 3
     (
@@ -592,7 +596,7 @@ session_hook() {
         [[ -z "$project" ]] || export CLAUDE_PROJECT_DIR="$project"
         printf '{"session_id":"%s"}' "$sid" |
             env HOME="$TEST_DIR/home" INTERLAB_MUTATIONS_DB="$TEST_DIR/none.db" "$@" \
-                bash "$REPO_ROOT/hooks/interspect-session.sh"
+                bash "$REPO_ROOT/tests/shell/helpers/intake.sh"
     ) >/dev/null 2>"$HOOK_ERR"
 }
 
@@ -736,7 +740,7 @@ assert_eq "without a project nothing is calibrated" "$(calibrate "$TEST_DIR/no-p
 assert_eq "a private database is not calibrated" "$(calibrate "$DB_" "$DA" "$TEST_DIR/private.db")" ""
 
 if (( HAVE_IC )); then
-    echo "=== 12. The session hook uses only the selected project's kernel ==="
+    echo "=== 12. Intake uses only the selected project's kernel ==="
     CURSOR=interspect-consumer
     REVIEW_CURSOR=interspect-disagreement-review-cursor
 
@@ -759,8 +763,8 @@ if (( HAVE_IC )); then
     [[ -n "$RUN_A" && -n "$RUN_B" ]]
     assert_ok "disposable kernels hold one run each" "$?"
 
-    rc=0; session_hook "$KB" "$KA" k1 || rc=$?
-    assert_ok "hook selecting A from B exits 0" "$rc"
+    rc=0; intake "$KB" "$KA" k1 || rc=$?
+    assert_ok "intake selecting A from B exits 0" "$rc"
     assert_eq "A gets its own phase event" "$(evidence "$KA" "source='kernel-phase' AND context LIKE '%$RUN_A%'")" "1"
     assert_eq "A gets its own review event" "$(evidence "$KA" "source='kernel-review' AND context LIKE '%find-a%'")" "1"
     assert_eq "A gets nothing from B's kernel" "$(evidence "$KA" "context LIKE '%$RUN_B%' OR context LIKE '%find-b%'")" "0"
@@ -771,25 +775,25 @@ if (( HAVE_IC )); then
     assert_eq "B's kernel has no interspect cursor" "$(cursors "$KB")" ""
 
     before=$(evidence "$KA" 1=1)
-    session_hook "$KB" "$KA" k2 "GIT_DIR=$KB/.git" "GIT_WORK_TREE=$KB"
+    intake "$KB" "$KA" k2 "GIT_DIR=$KB/.git" "GIT_WORK_TREE=$KB"
     assert_eq "a second session ingests nothing twice, even with B's Git variables" "$(evidence "$KA" 1=1)" "$before"
     assert_eq "B's kernel still has no interspect cursor" "$(cursors "$KB")" ""
 
     mkdir -p "$KB/sub/dir"
-    session_hook "$KB/sub/dir" "" k3
+    intake "$KB/sub/dir" "" k3
     assert_eq "from a subfolder, the project's own kernel is read" "$(evidence "$KB" "context LIKE '%$RUN_B%'")" "1"
     assert_eq "from a subfolder, nothing comes from A" "$(evidence "$KB" "context LIKE '%$RUN_A%'")" "0"
 
     KC="$TEST_DIR/kern-c"; make_repo "$KC" c
     kernel "$KB" run advance "$RUN_B" >/dev/null 2>&1
     before=$(cursors "$KB")
-    rc=0; session_hook "$KB" "$KC" k4 || rc=$?
-    assert_ok "hook exits 0 when the selected project has no kernel database" "$rc"
+    rc=0; intake "$KB" "$KC" k4 || rc=$?
+    assert_ok "intake exits 0 when the selected project has no kernel database" "$rc"
     assert_eq "no kernel database means no kernel evidence" "$(evidence "$KC" 1=1)" "0"
     assert_eq "B's cursors do not move for that session" "$(cursors "$KB")" "$before"
     [[ ! -e "$KC/.clavain/intercore.db" ]]
-    assert_ok "the hook creates no kernel database" "$?"
-    assert_eq "the hook stays silent" "$(cat "$HOOK_ERR")" ""
+    assert_ok "intake creates no kernel database" "$?"
+    assert_eq "intake stays silent" "$(cat "$HOOK_ERR")" ""
     STATUS_ERR=$(
         cd "$KB"
         export CLAUDE_PROJECT_DIR="$KC" HOME="$TEST_DIR/home"
@@ -797,37 +801,37 @@ if (( HAVE_IC )); then
         source "$REPO_ROOT/hooks/lib-interspect.sh"
         _interspect_ensure_db
         DB=$(_interspect_db_path)
-        eval "$(extract_bash_block "$REPO_ROOT/commands/interspect-status.md" "SIGNED_RECEIPTS=")" 2>&1 >/dev/null
+        _interspect_kernel_report 2>&1 >/dev/null
     )
     [[ "$STATUS_ERR" == *"kernel evidence skipped: the selected project has no .clavain/intercore.db"* ]]
-    assert_ok "interspect-status says why the kernel was skipped" "$?"
+    assert_ok "the kernel report says why the kernel was skipped" "$?"
 
     PARENT="$TEST_DIR/kern-parent"; kernel_project "$PARENT" find-parent >/dev/null
     make_repo "$PARENT/child" child
-    session_hook "$PARENT/child" "" k5
+    intake "$PARENT/child" "" k5
     assert_eq "a kernel in a folder above the project is not read" "$(evidence "$PARENT/child" 1=1)" "0"
     assert_eq "a kernel in a folder above the project gets no cursor" "$(cursors "$PARENT")" ""
 
     mkdir -p "$PARENT/plain" "$TEST_DIR/priv-kern"
     chmod 700 "$TEST_DIR/priv-kern"
-    session_hook "$PARENT/plain" "" k6 "GIT_CEILING_DIRECTORIES=$PARENT" "INTERSPECT_PRIVATE_DB=$TEST_DIR/priv-kern/interspect.db"
+    intake "$PARENT/plain" "" k6 "GIT_CEILING_DIRECTORIES=$PARENT" "INTERSPECT_PRIVATE_DB=$TEST_DIR/priv-kern/interspect.db"
     assert_eq "a private database without a project reads no kernel" "$(read_db "$TEST_DIR/priv-kern/interspect.db" "SELECT COUNT(*) FROM evidence;")" "0"
     assert_eq "a private database without a project registers no cursor" "$(cursors "$PARENT")" ""
 
     SPACE="$TEST_DIR/kern-a "
     RUN_S=$(kernel_project "$SPACE" find-space)
-    session_hook "$KA" "$SPACE" k7
+    intake "$KA" "$SPACE" k7
     assert_eq "a folder name ending in a space gets its own events" "$(evidence "$SPACE" "context LIKE '%$RUN_S%'")" "1"
     assert_eq "a folder name ending in a space gets none of its neighbour's" "$(evidence "$SPACE" "context LIKE '%$RUN_A%'")" "0"
 
     KD="$TEST_DIR/kern-d"; make_repo "$KD" d; mkdir -p "$KD/.clavain"
     echo "not a database" > "$KD/.clavain/intercore.db"
-    rc=0; session_hook "$KB" "$KD" k8 || rc=$?
-    assert_ok "hook exits 0 when the kernel database is unreadable" "$rc"
+    rc=0; intake "$KB" "$KD" k8 || rc=$?
+    assert_ok "intake exits 0 when the kernel database is unreadable" "$rc"
     assert_eq "an unreadable kernel gives no evidence" "$(evidence "$KD" 1=1)" "0"
     assert_eq "an unreadable kernel file is left as it was" "$(cat "$KD/.clavain/intercore.db")" "not a database"
 
-    # What /interspect:interspect-status prints about the kernel, and its receipt count.
+    # What the kernel report prints, and the receipt count of /interspect:interspect-status.
     status_err() {
         (
             cd "$KB"
@@ -836,15 +840,16 @@ if (( HAVE_IC )); then
             source "$REPO_ROOT/hooks/lib-interspect.sh"
             _interspect_ensure_db
             DB=$(_interspect_db_path)
+            _interspect_kernel_report >/dev/null
             eval "$(extract_bash_block "$REPO_ROOT/commands/interspect-status.md" "SIGNED_RECEIPTS=")" >/dev/null
             printf 'receipts=%s\n' "$SIGNED_RECEIPTS" >&2
         ) 2>&1 >/dev/null
     }
 
-    session_hook "$KB" "$DB_/link/.." k-dots
+    intake "$KB" "$DB_/link/.." k-dots
     assert_eq "a root through a link and .. never uses the kernel beside the link" "$(cursors "$DB_" 2>/dev/null)" ""
     RUN_DA=$(kernel_project "$DA" find-da); RUN_DB=$(kernel_project "$DB_" find-db)
-    session_hook "$DB_" "$DB_/link/.." k-dots2
+    intake "$DB_" "$DB_/link/.." k-dots2
     assert_eq "that root gets its own kernel events" "$(evidence "$DA" "context LIKE '%$RUN_DA%'")" "1"
     assert_eq "that root gets none of the other project's" "$(evidence "$DA" "context LIKE '%$RUN_DB%' OR context LIKE '%find-db%'")" "0"
     assert_eq "the other project's cursors do not move" "$(cursors "$DB_")" ""
@@ -855,7 +860,7 @@ if (( HAVE_IC )); then
     mkdir -p "$KL/.clavain"; ln -s "$DB_/.clavain/intercore.db" "$KL/.clavain/intercore.db"
     ln -s "$DB_/.clavain" "$KM/.clavain"
     for project in "$KL" "$KM"; do
-        session_hook "$project" "$project" k-link
+        intake "$project" "$project" k-link
         assert_eq "no cursor is set through ${project##*/}" "$(cursors "$DB_")" ""
         if [[ "$project" == "$KM" ]]; then
             # The whole folder is linked: no evidence database may be made in it.
@@ -865,7 +870,7 @@ if (( HAVE_IC )); then
         fi
         assert_eq "no event is read through ${project##*/}" "$got" "0"
         [[ "$(status_err "$project")" == *"kernel evidence skipped"*"symbolic link"* ]]
-        assert_ok "interspect-status says the kernel is linked (${project##*/})" "$?"
+        assert_ok "the kernel report says the kernel is linked (${project##*/})" "$?"
     done
 
     # Receipts are counted in the project's own kernel, whatever INTERCORE_DB says.
@@ -884,7 +889,7 @@ if (( HAVE_IC )); then
     assert_ok "receipts are not counted through a linked kernel" "$?"
 
     [[ "$(status_err "$KA")" != *"paused"* ]]
-    assert_ok "interspect-status reports no pause for healthy cursors" "$?"
+    assert_ok "the kernel report shows no pause for healthy cursors" "$?"
 
     # A position that ic cannot read makes it start again from 0, which repeats rows.
     KDB="$KA/.clavain/intercore.db"
@@ -900,13 +905,13 @@ if (( HAVE_IC )); then
         '{"phase":1,"phase":"x","phase":1,"dispatch":0}' '{"phase":1,"dispatch":0,"other":NaN}' \
         $'{"phase":1,\n"dispatch":"x"}'; do
         set_event_cursor "$bad"
-        session_hook "$KA" "$KA" "k-bad$((++n))"
+        intake "$KA" "$KA" "k-bad$((++n))"
         assert_eq "position $bad ingests nothing again" "$(evidence "$KA" "source LIKE 'kernel-%'")" "$before"
         assert_eq "position $bad is kept" "$(get_event_cursor)" "$bad"
     done
     [[ "$(status_err "$KA")" == *"kernel events paused"*"$CURSOR"* ]]
-    assert_ok "interspect-status says that event reading is paused" "$?"
-    assert_eq "interspect-status leaves the position alone" "$(get_event_cursor)" "$bad"
+    assert_ok "the kernel report says that event reading is paused" "$?"
+    assert_eq "the kernel report leaves the position alone" "$(get_event_cursor)" "$bad"
 
     # Review events and interlab results are read after the event stream, so they wait too.
     emit_review() {
@@ -917,25 +922,25 @@ if (( HAVE_IC )); then
     sqlite3 "$MUT" "CREATE TABLE mutations (id INTEGER PRIMARY KEY, task_type TEXT, hypothesis TEXT, quality_signal REAL, campaign_id TEXT, created_at TEXT, is_new_best INTEGER);
         INSERT INTO mutations VALUES (1,'speed','h1',0.5,'c','2026-01-01',1);"
     emit_review find-late
-    session_hook "$KA" "$KA" k-indep "INTERLAB_MUTATIONS_DB=$MUT"
+    intake "$KA" "$KA" k-indep "INTERLAB_MUTATIONS_DB=$MUT"
     assert_eq "review events wait while the event position is unreadable" "$(evidence "$KA" "context LIKE '%find-late%'")" "0"
     assert_eq "interlab results wait while the event position is unreadable" "$(evidence "$KA" "source='interlab:speed'")" "0"
 
     set_event_cursor "$GOOD_CURSOR"
-    session_hook "$KA" "$KA" k-drain "INTERLAB_MUTATIONS_DB=$MUT"
+    intake "$KA" "$KA" k-drain "INTERLAB_MUTATIONS_DB=$MUT"
     assert_eq "a waiting review event is stored once for its agent" "$(evidence "$KA" "source_table='review_events' AND context LIKE '%find-late%'")" "1"
     assert_eq "a waiting interlab result is stored" "$(evidence "$KA" "source='interlab:speed'")" "1"
     sqlite3 "$MUT" "INSERT INTO mutations VALUES (2,'speed','h2',0.6,'c','2026-01-02',1);"
     # A review event also appears in the event stream, so count only its per-agent row.
     emit_review find-later
-    session_hook "$KA" "$KA" k-review "INTERLAB_MUTATIONS_DB=$MUT"
+    intake "$KA" "$KA" k-review "INTERLAB_MUTATIONS_DB=$MUT"
     assert_eq "the next interlab result is stored with the next event" "$(evidence "$KA" "source='interlab:speed'")" "2"
     assert_eq "a review event is stored once for its agent" "$(evidence "$KA" "source_table='review_events' AND context LIKE '%find-later%'")" "1"
 
     # Cursors written before a kernel gained a new event source lack its field.
     set_event_cursor "$(jq -c '{phase,dispatch}' <<< "$GOOD_CURSOR")"
     before=$(evidence "$KA" 1=1)
-    session_hook "$KA" "$KA" k-old
+    intake "$KA" "$KA" k-old
     [[ "$(status_err "$KA")" != *"paused"* ]]
     assert_ok "a position from an older kernel is accepted" "$?"
 
@@ -943,13 +948,13 @@ if (( HAVE_IC )); then
         saved=$(sqlite3 "$KDB" "SELECT payload FROM state WHERE key='$key';")
         sqlite3 "$KDB" "UPDATE state SET payload='\"oops\"' WHERE key='$key';"
         [[ "$(status_err "$KA")" == *"paused"*"$key"* ]]
-        assert_ok "interspect-status names the unreadable $key" "$?"
+        assert_ok "the kernel report names the unreadable $key" "$?"
         sqlite3 "$KDB" "UPDATE state SET payload='$saved' WHERE key='$key';"
     done
 
     before=$(evidence "$KA" 1=1)
     sqlite3 "$KA/.clavain/intercore.db" "ALTER TABLE state RENAME TO state_gone;"
-    session_hook "$KA" "$KA" k10
+    intake "$KA" "$KA" k10
     assert_eq "unreadable cursors ingest nothing again" "$(evidence "$KA" 1=1)" "$before"
 fi
 
