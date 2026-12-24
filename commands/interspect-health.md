@@ -1,12 +1,14 @@
 ---
 name: interspect-health
-description: Signal collection diagnostics — check evidence channels, dark sessions, DB health
+description: Evidence store diagnostics — manual corrections, stored history, DB health
 disable-model-invocation: true
 ---
 
 # Interspect Health
 
-Diagnostics for Interspect's signal collection system. Checks each evidence channel and reports overall health.
+Diagnostics for Interspect's evidence store.
+
+**Automatic collection is frozen.** No hook records sessions or agent dispatches, or copies kernel events. Manual corrections still work. Never report a frozen channel as a fault or suggest repairing its hook.
 
 ## Locate Library
 
@@ -27,7 +29,7 @@ DB=$(_interspect_db_path)
 
 ## Channel Diagnostics
 
-Check each evidence collection channel for the last 7 days:
+Check what is stored and what arrived in the last 7 days:
 
 ### Session Tracking
 
@@ -38,22 +40,16 @@ TOTAL_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;")
 LAST_SESSION=$(sqlite3 "$DB" "SELECT MAX(start_ts) FROM sessions;")
 ```
 
-Status logic:
-- **OK**: >= 1 session in last 7 days with both start and end
-- **WARN**: sessions exist but all in last 7 days are dark (no end_ts)
-- **INACTIVE**: no sessions in last 7 days
+Status: always **FROZEN**. Nothing records sessions, so no recent rows is expected.
 
-### Evidence Hook (agent dispatch)
+### Agent Dispatches
 
 ```bash
 DISPATCH_7D=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'agent_dispatch' AND ts > datetime('now', '-7 days');")
 LAST_DISPATCH=$(sqlite3 "$DB" "SELECT MAX(ts) FROM evidence WHERE event = 'agent_dispatch';")
 ```
 
-Status logic:
-- **OK**: >= 1 dispatch event in last 7 days
-- **WARN**: dispatch events exist but none in last 7 days
-- **INACTIVE**: no dispatch events ever recorded
+Status: always **FROZEN**. Nothing records dispatches, so no recent rows is expected.
 
 ### Correction Signals
 
@@ -85,13 +81,13 @@ INTEGRITY=$(sqlite3 "$DB" "PRAGMA integrity_check;" | head -1)
 ### Signal Channels
 | Channel | Status | Last 7d | Total | Last Event |
 |---------|--------|---------|-------|------------|
-| Session tracking | {OK/WARN/INACTIVE} | {count} | {total} | {last} |
-| Evidence hook | {OK/WARN/INACTIVE} | {count} | {total} | {last} |
+| Session tracking | FROZEN | {count} | {total} | {last} |
+| Agent dispatches | FROZEN | {count} | {total} | {last} |
 | Correction signals | {OK/WARN/INACTIVE} | {count} | {total} | {last} |
 
-### Dark Sessions
-{dark_count} sessions with no recorded end (started > 24h ago).
-{if dark > 0: "These represent crashed or killed sessions. Evidence from these sessions is still counted."}
+### Stored Sessions With No Recorded End
+{dark_count} (started > 24h ago).
+{if dark > 0: "These crashed, were killed, or were open when collection was frozen. Their evidence is still counted."}
 
 ### Database
 - Size: {db_size} bytes
@@ -101,11 +97,9 @@ INTEGRITY=$(sqlite3 "$DB" "PRAGMA integrity_check;" | head -1)
 
 ### Recommendations
 {Generate recommendations based on findings:
-- If INACTIVE channels: "Run /interspect:interspect-correction to generate correction signals"
-- If many dark sessions: "Session end hook may not be firing — check hooks.json registration"
-- If no dispatch events: "Task tool PostToolUse matcher may not be supported — this is expected and acceptable. /interspect:interspect-correction is the primary evidence source."
-- If DB integrity fails: "Database corruption detected — consider deleting and re-creating"
-- If all OK: "All channels healthy. Continue using /interspect:interspect-correction to build evidence."}
+- If correction signals are INACTIVE: "Run /interspect:interspect-correction to generate correction signals"
+- If DB integrity fails: "Database corruption detected — keep a copy of the file before any repair"
+- Otherwise: "The store is healthy. Record corrections with /interspect:interspect-correction."}
 ```
 
 ## Skill Signal Coverage (`--source-kind=skill`)
@@ -153,11 +147,11 @@ Report:
 
 Recommendations:
 - A signal with 0 rows: expected in a new database. Skill calibration is frozen, so nothing collects skill signals now.
-- `tokens` empty but others present: the CASS analytics join (`os/Alwe`) is unavailable — expected until CASS data lands.
+- `tokens` empty but others present: the CASS analytics join (`os/Alwe`) had no data. Nothing collects it now.
 - Dark skills: expected while skill calibration is frozen. Do not suggest running a collector.
 
 ## Edge Cases
 
 - **No database:** Report "Interspect database not initialized. It will be created automatically on next session start or when running `/interspect:interspect-correction`."
-- **All channels inactive:** This is normal for a fresh install. Guide the user to generate first evidence.
+- **No evidence at all:** Normal for a fresh install. Point the user to `/interspect:interspect-correction`.
 - **No skill signals:** Expected. Skill calibration is frozen, so none will arrive. Do not suggest waiting or running a collector.

@@ -30,29 +30,24 @@ def test_default_remains_project_local(tmp_path):
     assert resolve(tmp_path).stdout.strip() == str(tmp_path / ".clavain/interspect/interspect.db")
 
 
-def test_private_override_records_real_session_without_project_writes(tmp_path):
+def test_private_override_is_used_without_project_writes(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     state = tmp_path / "state"
     state.mkdir(mode=0o700)
     db = state / "interspect.db"
     env = dict(os.environ, CLAUDE_PROJECT_DIR=str(project), INTERSPECT_PRIVATE_DB=str(db))
-    p = subprocess.run(["bash", str(ROOT / "hooks/interspect-session.sh")],
-                       input=json.dumps({"session_id": "private-state-test"}), text=True,
-                       capture_output=True, cwd=project, env=env, timeout=30)
-    assert p.returncode == 0
-    assert list(project.iterdir()) == []
-    assert db.stat().st_mode & 0o777 == 0o600
-    with sqlite3.connect(db) as connection:
-        assert connection.execute("SELECT session_id FROM sessions").fetchall() == [("private-state-test",)]
-        assert connection.execute("SELECT project FROM sessions").fetchone()[0] == project.name
-    p = subprocess.run(["bash", str(ROOT / "hooks/interspect-session-end.sh")],
-                       input=json.dumps({"session_id": "private-state-test"}), text=True,
-                       capture_output=True, cwd=project, env=env, timeout=30)
-    assert p.returncode == 0
-    with sqlite3.connect(db) as connection:
-        assert connection.execute("SELECT end_ts FROM sessions").fetchone()[0]
-    assert list(project.iterdir()) == []
+    # The hook only creates the store; the intake steps it used to run also record.
+    for script, recorded in (("hooks/interspect-session.sh", []),
+                             ("tests/shell/helpers/intake.sh", [("private-state-test", project.name)])):
+        p = subprocess.run(["bash", str(ROOT / script)],
+                           input=json.dumps({"session_id": "private-state-test"}), text=True,
+                           capture_output=True, cwd=project, env=env, timeout=30)
+        assert p.returncode == 0
+        assert list(project.iterdir()) == []
+        assert db.stat().st_mode & 0o777 == 0o600
+        with sqlite3.connect(db) as connection:
+            assert connection.execute("SELECT session_id, project FROM sessions").fetchall() == recorded
 
 
 @pytest.mark.parametrize("kind", ["empty", "relative", "trailing-slash", "trailing-dot", "newline", "missing-parent", "public-parent", "link", "directory", "hardlink", "parent-link", "wal-link", "shm-link", "journal-link"])
@@ -97,9 +92,9 @@ def test_invalid_override_fails_without_project_fallback(tmp_path, kind):
     assert result.returncode != 0
     assert not result.stdout.strip()
     assert not (tmp_path / ".clavain").exists()
-    for name in ("interspect-session", "interspect-session-end", "interspect-evidence"):
-        hook = subprocess.run(["bash", str(ROOT / "hooks" / (name + ".sh"))],
-                              input='{"session_id":"invalid-path","tool_name":"Task"}', text=True,
+    for script in ("hooks/interspect-session.sh", "tests/shell/helpers/intake.sh"):
+        hook = subprocess.run(["bash", str(ROOT / script)],
+                              input='{"session_id":"invalid-path"}', text=True,
                               capture_output=True, cwd=tmp_path,
                               env=dict(os.environ, CLAUDE_PROJECT_DIR=str(tmp_path), INTERSPECT_PRIVATE_DB=str(path)), timeout=10)
         assert hook.returncode == 0

@@ -1,12 +1,14 @@
 ---
 name: interspect-status
-description: Interspect overview — session counts, evidence stats, active canaries, and modifications
+description: Interspect overview — stored evidence and session counts, stored canaries, and modifications
 argument-hint: "[optional: agent or component name for detailed view]"
 ---
 
 # Interspect Status
 
-Show the current state of Interspect's evidence collection and (future) modification system.
+Show what Interspect has stored and which modifications are in force.
+
+**Automatic collection is frozen.** No hook records sessions or agent dispatches, or copies kernel events. Only corrections made by hand and rows other tools write are new.
 
 <status_target> #$ARGUMENTS </status_target>
 
@@ -51,7 +53,7 @@ if ! declare -F _interspect_project_root >/dev/null 2>&1; then
 fi
 DB="${DB:-$(_interspect_db_path 2>/dev/null || true)}"
 
-# Session stats
+# Stored session stats. Nothing records sessions now.
 TOTAL_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions;")
 DARK_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions WHERE end_ts IS NULL AND start_ts < datetime('now', '-24 hours');")
 RECENT_SESSIONS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM sessions WHERE start_ts > datetime('now', '-7 days');")
@@ -67,8 +69,6 @@ DISPATCH_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE event = 'age
 # integrity with `ic receipt verify --since=30d`.
 SIGNED_RECEIPTS=$(_interspect_receipt_count)
 
-# The session hook is silent, so say here when it reads no kernel evidence and why.
-_interspect_kernel_report
 
 # Top agents by evidence count
 TOP_AGENTS=$(sqlite3 -separator ' | ' "$DB" "SELECT source, COUNT(*) as cnt, COUNT(DISTINCT session_id) as sessions FROM evidence GROUP BY source ORDER BY cnt DESC LIMIT 10;")
@@ -92,15 +92,15 @@ Present as:
 ```
 ## Interspect Status
 
-### Sessions
+### Sessions (stored history; collection is frozen)
 - Total: {total_sessions}
-- Last 7 days: {recent_sessions}
-- Dark (abandoned): {dark_sessions}
+- Last 7 days: {recent_sessions} (0 is expected)
+- No recorded end: {dark_sessions}
 
 ### Evidence
 - Total events: {total_evidence}
 - Overrides (corrections): {override_count}
-- Agent dispatches: {dispatch_count}
+- Agent dispatches: {dispatch_count} (stored history)
 - Signed receipts: {signed_receipts} (verify: `ic receipt verify --since=30d`)
 
 ### Top Agents by Evidence

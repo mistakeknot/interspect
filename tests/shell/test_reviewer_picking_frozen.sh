@@ -59,11 +59,7 @@ assert_eq "both canaries start active" "$BEFORE" "fd-open:active:0 fd-done:activ
 echo "=== Hooks take no automatic step ==="
 START=$(echo '{"session_id":"s1"}' | hook interspect-session.sh)
 assert_eq "session start succeeds" "$?" "0"
-echo '{"session_id":"s1","tool_name":"Task","tool_input":{"subagent_type":"rev","description":"d"}}' | hook interspect-evidence.sh
-assert_eq "tool hook succeeds" "$?" "0"
 lib '_interspect_insert_evidence s1 fd-open override agent_wrong "{}" interspect-correction' >/dev/null
-echo '{"session_id":"s1"}' | hook interspect-session-end.sh
-assert_eq "session end succeeds" "$?" "0"
 assert_eq "tuning text is not added to the session" "$(has "$START" "TUNING TEXT")" "no"
 assert_eq "a waiting proposal is not offered" "$(has "$START" "fd-waiting")" "no"
 assert_eq "no canary sample is taken" "$(q "SELECT COUNT(*) FROM canary_samples;")" "0"
@@ -90,10 +86,7 @@ assert_eq "status does not judge canaries" "$(grep -c '_interspect_check_canarie
 
 echo "=== What stays ==="
 assert_eq "active exclusions are still announced" "$(has "$START" "fd-kept-out")" "yes"
-assert_eq "session row recorded and closed" \
-    "$(q "SELECT COUNT(*) FROM sessions WHERE session_id='s1' AND end_ts IS NOT NULL;")" "1"
-assert_eq "agent call recorded" "$(q "SELECT source FROM evidence WHERE session_id='s1' AND event='agent_dispatch';")" "rev"
-assert_eq "manual correction recorded" "$(q "SELECT source FROM evidence WHERE session_id='s1' AND event='override';")" "fd-open"
+assert_eq "manual correction recorded without a session row" "$(q "SELECT source FROM evidence WHERE session_id='s1' AND event='override';")" "fd-open"
 q "UPDATE canary SET status='alert' WHERE group_id='fd-done';"
 assert_eq "a stored alert is still shown" \
     "$(has "$(echo '{"session_id":"s2"}' | hook interspect-session.sh)" "Canary alert for fd-done")" "yes"

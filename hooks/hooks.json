@@ -12,32 +12,6 @@
           }
         ]
       }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "Task",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/interspect-evidence.sh",
-            "timeout": 10,
-            "args": []
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/interspect-session-end.sh",
-            "timeout": 10,
-            "args": []
-          }
-        ]
-      }
     ]
   }
 }
