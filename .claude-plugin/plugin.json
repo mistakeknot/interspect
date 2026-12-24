@@ -1,6 +1,6 @@
 {
   "name": "interspect",
-  "version": "0.1.30",
+  "version": "0.1.31",
   "description": "Evidence store and manual reviewer exclusions for flux-drive reviewers. Records corrections made by hand and evidence other tools write, reports what is stored, and applies exclusions made by hand. Automatic collection, automatic reviewer picking and skill calibration are frozen; stored data stays readable. Companion plugin for Clavain.",
   "author": {
     "name": "mistakeknot"
