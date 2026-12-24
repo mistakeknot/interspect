@@ -38,7 +38,7 @@ AGENTS=$(sqlite3 -separator ' | ' "$DB" "
         source,
         COUNT(*) as events,
         COUNT(DISTINCT session_id) as sessions,
-        COUNT(DISTINCT project) as projects,
+        COUNT(DISTINCT NULLIF(project, '')) as projects,
         MAX(ts) as last_seen
     FROM evidence
     GROUP BY source

@@ -1053,6 +1053,7 @@ _interspect_get_classified_patterns() {
     # Query with normalization: merge interflux:fd-X and interflux:review:fd-X
     # into fd-X for routing-eligible patterns. Non-fd-* sources pass through unchanged.
     # Quarantine filter: exclude evidence still within quarantine period (rsj.1.4).
+    # Older skill rows name no project; "unknown" is not one more project.
     sqlite3 -separator '|' "$db" "
         SELECT
             CASE
@@ -1063,7 +1064,7 @@ _interspect_get_classified_patterns() {
             END as norm_source,
             event, COALESCE(override_reason,''),
             COUNT(*) as ec, COUNT(DISTINCT COALESCE(gate_session, session_id)) as sc,
-            COUNT(DISTINCT project) as pc
+            COUNT(DISTINCT CASE WHEN source_kind = 'skill' THEN NULLIF(project, '') ELSE project END) as pc
         FROM evidence
         WHERE $(_interspect_eligible_sql)
         GROUP BY norm_source, event, override_reason

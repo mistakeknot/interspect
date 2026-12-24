@@ -13,9 +13,10 @@ signal_kind: ``bead_close``
 We read ``.beads/issues.jsonl`` DIRECTLY (one JSON object per line) — never the
 ``bd`` CLI. Beads carry no ``project`` field, so the project is the
 ``.beads/issues.jsonl`` *file* we read; we resolve it from the evidence row's
-``project`` path (a repo path written by the tool-time adapter). Audit-log rows
-name no project, and nothing we record says reliably which one they came from, so
-they stay pending: the selected project is never used in place of a missing name.
+``project`` path, which the tool-time adapter and the audit log both record. Older
+audit-log rows name no project, and nothing we record says reliably which one they
+came from, so they stay pending: the selected project is never used in place of a
+missing name.
 
 ═══ Matching heuristic (necessarily approximate — stays conservative) ═════════
 
@@ -36,7 +37,9 @@ on". We deliberately SKIP rather than guess when:
   - no bead has ``started_at <= invocation_ts`` (nothing was active; pending),
   - two or more candidate beads share the same latest ``started_at`` within a
     tie window (ambiguous → skip), or
-  - the attributed bead is still non-terminal at scan time (pending).
+  - the attributed bead is still non-terminal at scan time (pending), or
+  - it was finished or deferred before the invocation, or at an unknown time
+    (pending): an export that has not been refreshed must not score later calls.
 
 Skipping is safe: pending rows are simply re-examined on the next run, when more
 history is available. This trades coverage for precision on purpose — a wrong
@@ -190,20 +193,18 @@ def score_bead(
 
     Terminal-within-window:
       closed/resolved → (1.0, 1.0); deferred/rejected → (0.0, 0.0).
-    Non-terminal, or terminal but outside the 7d window → SKIP.
+    Non-terminal, or terminal at any other or unknown time → SKIP.
     """
     horizon = invocation_ts + timedelta(days=window_days)
     status = bead.status.lower()
 
+    # Require the end to land inside the window after the invocation.
+    ended = bead.closed_at or bead.updated_at
+    if ended is None or not invocation_ts <= ended <= horizon:
+        return None
     if status in CLOSED_STATES:
-        # Require the close to land inside the window after the invocation.
-        if bead.closed_at is not None and bead.closed_at > horizon:
-            return None
         return (1.0, 1.0)
     if status in REJECTED_STATES:
-        ref = bead.closed_at or bead.updated_at
-        if ref is not None and ref > horizon:
-            return None
         return (0.0, 0.0)
     # open / in_progress / blocked → no terminal state yet.
     return None

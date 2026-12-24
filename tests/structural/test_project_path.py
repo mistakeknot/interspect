@@ -3,6 +3,7 @@ second hard link, and an invocation without an answer never hides a later one.""
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import sqlite3
@@ -22,6 +23,7 @@ import collect_tokens  # noqa: E402
 from project_root import ProjectRootError, project_db, project_path  # noqa: E402
 
 DB = ".clavain/interspect/interspect.db"
+ingest = importlib.import_module("ingest-skill-audit")
 
 
 def _env(tmp_path: Path, project: Path) -> dict[str, str]:
@@ -279,6 +281,67 @@ def test_audit_rows_get_no_beads_because_they_name_no_project(tmp_path, storage,
         answered = conn.execute("SELECT invocation_id FROM skill_signals WHERE signal_kind = 'bead_close'").fetchall()
         assert answered == [("inv-named",)]
         assert len(_common.pending_evidence(conn, "bead_close")) == unanswered + 2
+
+
+def test_audit_rows_are_answered_from_the_project_they_name(tmp_path):
+    """Both calls go into one database; only y has beads, so only y's call is answered."""
+    y, conn = _bead_project(tmp_path, 0)
+    conn.execute("DELETE FROM evidence")
+    conn.commit()
+    x = tmp_path / "x" / y.name
+    x.mkdir(parents=True)
+    row = {"ts": "2026-03-01T01:00:00Z", "tool": "Skill", "session_id": "s", "exit_code": 0}
+    names = {"in-x": str(x), "in-y": str(y), "none": None, "empty": "", "relative": y.name,
+             "home": "~/" + y.name, "number": 5, "lone surrogate": f"{y}\ud800", "two lines": f"{y}\n"}
+    log = tmp_path / "audit.log"
+    log.write_text("".join(json.dumps(row | {"name": name, "project": project}) + "\n"
+                           for name, project in names.items()) + json.dumps(row | {"name": "old"}) + "\n")
+    env = _env(tmp_path, x)
+    db = conn.execute("PRAGMA database_list").fetchone()[2]
+    for script, args in (("ingest-skill-audit.py", ["--source", str(log), "--format", "audit"]),
+                         ("signals/collect_bead_close.py", [])):
+        subprocess.run([sys.executable, str(ROOT / "scripts" / script), "--db", db, *args],
+                       cwd=x, env=env, check=True, capture_output=True)
+    stored = dict(conn.execute("SELECT source, project FROM evidence"))
+    assert stored == dict.fromkeys([*names, "old"], "") | {"in-x": str(x), "in-y": str(y)}
+    assert conn.execute("SELECT skill_name FROM skill_signals WHERE signal_kind = 'bead_close'").fetchall() == [("in-y",)]
+
+
+def test_naming_the_project_does_not_change_an_audit_rows_id(tmp_path):
+    row = {"ts": "2026-03-01T01:00:00Z", "tool": "Skill", "name": "a:b", "session_id": "s"}
+    ids = [next(ingest.parse_audit(iter([json.dumps(r)]))).invocation_id for r in (row, row | {"project": "/p"})]
+    assert ids[0] == ids[1]
+
+
+@pytest.mark.parametrize("status,ended,answered", [
+    ("deferred", "2026-02-01T00:00:00Z", 0), ("closed", None, 0), ("deferred", None, 0),
+    ("deferred", "2026-03-02T00:00:00Z", 1), ("closed", "2026-03-02T00:00:00Z", 1),
+    ("closed", "2026-03-20T00:00:00Z", 0)])
+def test_a_bead_must_end_after_the_call_to_answer_for_it(tmp_path, status, ended, answered):
+    """An export that is no longer refreshed must not score every later call."""
+    project, conn = _bead_project(tmp_path, 0)
+    (project / ".beads/issues.jsonl").write_text(json.dumps(
+        {"id": "x-1", "status": status, "started_at": "2026-01-01T00:00:00Z", "updated_at": ended}) + "\n")
+    assert _collect_beads(conn, 200)["written"] == answered
+
+
+def test_unknown_is_not_counted_as_one_more_project_for_skills(tmp_path):
+    project = tmp_path / "project"
+    conn = sqlite3.connect(_make_db(tmp_path, project))
+    for number, name in enumerate(["", "", "", "", project]):
+        _invoke(conn, number, f"2026-03-01T0{number}:00:00Z", name, session=f"s{number}")
+    conn.commit()
+
+    def pattern():
+        out = subprocess.run(["bash", "-c", 'source "$0/hooks/lib-interspect.sh"; _interspect_ensure_db; '
+                              "_interspect_get_classified_patterns", str(ROOT)],
+                             cwd=project, env=_env(tmp_path, project), check=True, capture_output=True, text=True)
+        return out.stdout.strip().split("|")[3:]
+
+    assert pattern() == ["5", "5", "1", "growing"]
+    _invoke(conn, 5, "2026-03-01T05:00:00Z", tmp_path / "other", session="s5")
+    conn.commit()
+    assert pattern() == ["6", "6", "2", "ready"]
 
 
 def test_a_named_project_is_answered_without_a_sessions_table(tmp_path):

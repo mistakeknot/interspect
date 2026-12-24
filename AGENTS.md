@@ -189,6 +189,7 @@ Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 → `infer-skill-goals.py` (Haiku one-shot, `skill_goals`) → `score-skills.py` (weighted composite, `skills` block in `routing-calibration.json`, `schema_version:3`)
 → `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override → canary → promote/auto-revert.
 
+- **Project of a skill call:** each audit row names its project folder (`project`, an absolute path), which selects the `.beads/issues.jsonl` that can answer `bead_close`. Rows without one, or whose project has no current export, stay pending.
 - **Signal→goal mapping:** `tokens→speed`, `error→precision`, `no_redirect→precision` (0.5×), `bead_close→completeness`.
 - **Per-action autonomy:** `tighten_description` / `when_to_use_add` auto-apply under `/interspect:interspect-enable-autonomy`; `skill_md_body_rewrite` / `availability` are propose-only (safe-list in `skill-autonomy-policy.json`).
 - All `/interspect:{tune,propose,approve,revert,status,effectiveness,health}` accept `--source-kind=skill`.

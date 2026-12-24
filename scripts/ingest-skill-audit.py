@@ -164,6 +164,17 @@ def _audit_invocation_id(ts: str, session_id: str, name: str) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _audit_project(value: object) -> str | None:
+    """The project folder an audit row names, or None when it names none.
+
+    Older rows have no ``project``. Anything but a plain absolute path could be
+    read as another folder later, so it counts as no name.
+    """
+    if isinstance(value, str) and value.startswith("/") and value.isprintable():
+        return value
+    return None
+
+
 def parse_audit(lines: Iterator[str]) -> Iterator[SkillRecord]:
     """Parse audit-log schema rows into SkillRecords (Skill rows only)."""
     for line in lines:
@@ -181,14 +192,13 @@ def parse_audit(lines: Iterator[str]) -> Iterator[SkillRecord]:
         session_id = obj.get("session_id") or ""
         if not name or not ts:
             continue
-        # audit.log carries no project field.
         yield SkillRecord(
             invocation_id=_audit_invocation_id(ts, session_id, name),
             session_id=session_id,
             skill_name=name,
             ts=ts,
             success=(obj.get("exit_code", 0) == 0),
-            project=None,
+            project=_audit_project(obj.get("project")),
         )
 
 
