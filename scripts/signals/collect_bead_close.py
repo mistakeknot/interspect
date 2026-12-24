@@ -32,13 +32,13 @@ Rationale: ``started_at`` marks entry into in_progress; the most-recently-
 started not-yet-closed bead is the best single guess for "what was being worked
 on". We deliberately SKIP rather than guess when:
 
-  - the row names no project (pending),
+  - the row names no project, or names it through a symbolic link (pending),
   - no ``.beads/issues.jsonl`` is found for the project (pending),
   - no bead has ``started_at <= invocation_ts`` (nothing was active; pending),
   - two or more candidate beads share the same latest ``started_at`` within a
     tie window (ambiguous → skip), or
   - the attributed bead is still non-terminal at scan time (pending), or
-  - it was finished or deferred before the invocation, or at an unknown time
+  - it was not finished or deferred after the invocation, or the time is unknown
     (pending): an export that has not been refreshed must not score later calls.
 
 Skipping is safe: pending rows are simply re-examined on the next run, when more
@@ -141,11 +141,13 @@ def resolve_beads_path(project: str) -> Path | None:
 
     ``project`` is a repo path string, and only that project's beads can answer
     for the row. Returns None, which leaves the row pending, when the file is missing, when it
-    could belong to another project as well (see project_path), or when the name is
-    empty or not an absolute path (it would depend on the current directory).
+    could belong to another project as well (see project_path), when the name is
+    empty or not an absolute path (it would depend on the current directory), or
+    when it leads through a symbolic link: the link may have pointed to another
+    project at the time of the call.
     """
     root = Path(os.path.expanduser(project))
-    if not root.is_absolute():
+    if not root.is_absolute() or os.path.realpath(root) != str(root):
         return None
     try:
         path = project_path(root, ".beads/issues.jsonl")
@@ -200,7 +202,7 @@ def score_bead(
 
     # Require the end to land inside the window after the invocation.
     ended = bead.closed_at or bead.updated_at
-    if ended is None or not invocation_ts <= ended <= horizon:
+    if ended is None or not invocation_ts < ended <= horizon:
         return None
     if status in CLOSED_STATES:
         return (1.0, 1.0)

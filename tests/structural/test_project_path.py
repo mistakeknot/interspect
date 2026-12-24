@@ -292,7 +292,7 @@ def test_audit_rows_are_answered_from_the_project_they_name(tmp_path):
     x.mkdir(parents=True)
     row = {"ts": "2026-03-01T01:00:00Z", "tool": "Skill", "session_id": "s", "exit_code": 0}
     names = {"in-x": str(x), "in-y": str(y), "none": None, "empty": "", "relative": y.name,
-             "home": "~/" + y.name, "number": 5, "lone surrogate": f"{y}\ud800", "two lines": f"{y}\n"}
+             "home": "~/" + y.name, "number": 5, "lone surrogate": f"{y}\ud800", "two lines": f"{y}\n", "not ascii": f"{y}\ufffd"}
     log = tmp_path / "audit.log"
     log.write_text("".join(json.dumps(row | {"name": name, "project": project}) + "\n"
                            for name, project in names.items()) + json.dumps(row | {"name": "old"}) + "\n")
@@ -307,6 +307,24 @@ def test_audit_rows_are_answered_from_the_project_they_name(tmp_path):
     assert conn.execute("SELECT skill_name FROM skill_signals WHERE signal_kind = 'bead_close'").fetchall() == [("in-y",)]
 
 
+def test_a_project_named_through_a_link_stays_unanswered(tmp_path):
+    """The link may have pointed to another project when the call was made."""
+    project, conn = _bead_project(tmp_path, 0)
+    alias = tmp_path / "current"
+    alias.symlink_to(project)
+    names = {"root": alias, "parent": tmp_path / "up" / project.name, "direct": project}
+    (tmp_path / "up").symlink_to(project.parent)
+    assert {k: collect_bead_close.resolve_beads_path(str(p)) is not None for k, p in names.items()} == {
+        "root": False, "parent": False, "direct": True}
+
+
+def test_invalid_bytes_in_the_log_do_not_name_another_project(tmp_path):
+    line = b'{"ts":"2026-03-01T01:00:00Z","tool":"Skill","name":"a:b","session_id":"s","project":"/app-\xff"}\n'
+    (tmp_path / "audit.log").write_bytes(line)
+    text = (tmp_path / "audit.log").read_text(encoding="utf-8", errors="replace")
+    assert next(ingest.parse_audit(iter([text]))).project is None
+
+
 def test_naming_the_project_does_not_change_an_audit_rows_id(tmp_path):
     row = {"ts": "2026-03-01T01:00:00Z", "tool": "Skill", "name": "a:b", "session_id": "s"}
     ids = [next(ingest.parse_audit(iter([json.dumps(r)]))).invocation_id for r in (row, row | {"project": "/p"})]
@@ -315,6 +333,7 @@ def test_naming_the_project_does_not_change_an_audit_rows_id(tmp_path):
 
 @pytest.mark.parametrize("status,ended,answered", [
     ("deferred", "2026-02-01T00:00:00Z", 0), ("closed", None, 0), ("deferred", None, 0),
+    ("deferred", "2026-03-01T01:00:00+01:00", 0), ("closed", "2026-03-01T01:00:00+01:00", 0),
     ("deferred", "2026-03-02T00:00:00Z", 1), ("closed", "2026-03-02T00:00:00Z", 1),
     ("closed", "2026-03-20T00:00:00Z", 0)])
 def test_a_bead_must_end_after_the_call_to_answer_for_it(tmp_path, status, ended, answered):
@@ -342,6 +361,10 @@ def test_unknown_is_not_counted_as_one_more_project_for_skills(tmp_path):
     _invoke(conn, 5, "2026-03-01T05:00:00Z", tmp_path / "other", session="s5")
     conn.commit()
     assert pattern() == ["6", "6", "2", "ready"]
+    # Any other event keeps counting it, so what can be routed stays the same.
+    conn.execute("UPDATE evidence SET event = 'override'")
+    conn.commit()
+    assert pattern() == ["6", "6", "3", "ready"]
 
 
 def test_a_named_project_is_answered_without_a_sessions_table(tmp_path):

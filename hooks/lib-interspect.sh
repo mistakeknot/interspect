@@ -1064,7 +1064,7 @@ _interspect_get_classified_patterns() {
             END as norm_source,
             event, COALESCE(override_reason,''),
             COUNT(*) as ec, COUNT(DISTINCT COALESCE(gate_session, session_id)) as sc,
-            COUNT(DISTINCT CASE WHEN source_kind = 'skill' THEN NULLIF(project, '') ELSE project END) as pc
+            COUNT(DISTINCT CASE WHEN source_kind = 'skill' AND event = 'skill_invocation' THEN NULLIF(project, '') ELSE project END) as pc
         FROM evidence
         WHERE $(_interspect_eligible_sql)
         GROUP BY norm_source, event, override_reason

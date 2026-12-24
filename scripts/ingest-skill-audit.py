@@ -168,9 +168,12 @@ def _audit_project(value: object) -> str | None:
     """The project folder an audit row names, or None when it names none.
 
     Older rows have no ``project``. Anything but a plain absolute path could be
-    read as another folder later, so it counts as no name.
+    read as another folder later, so it counts as no name. That includes any
+    non-ASCII name: bytes that are not valid UTF-8 are replaced on the way here,
+    which can spell the name of another folder.
     """
-    if isinstance(value, str) and value.startswith("/") and value.isprintable():
+    if (isinstance(value, str) and value.startswith("/")
+            and value.isascii() and value.isprintable()):
         return value
     return None
 
