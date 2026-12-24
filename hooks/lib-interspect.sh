@@ -459,6 +459,29 @@ _interspect_kernel_report() {
 
 # ─── DB initialization ──────────────────────────────────────────────────────
 
+# Refuse an interlab result that is already recorded. The evidence store is shared,
+# but each kernel keeps its own cursor, so a client using another kernel can offer
+# the same result again. The rule lives in the database so that it also covers older
+# clients, and is installed whenever the store is opened, so it is there before one
+# of them runs. Stored context is cut at 500 characters. A row is refused only when
+# its context still identifies the result: it is complete (a line break inside JSON
+# text is always escaped, so the ending cannot occur earlier), or it leads with the
+# checksum. A cut row from an older client is kept, even if that repeats a result.
+# Args: $1=db
+_interspect_ensure_mutation_guard() {
+    _interspect_sqlite_write "$1" "CREATE TRIGGER IF NOT EXISTS evidence_mutation_once
+        BEFORE INSERT ON evidence
+        WHEN NEW.event = 'mutation_best'
+             AND (substr(NEW.context, -3) = char(34, 10, 125)
+                  OR instr(NEW.context, '\"result_checksum\":') > 0)
+        BEGIN
+            SELECT RAISE(IGNORE) WHERE EXISTS (
+                SELECT 1 FROM evidence
+                WHERE source_event_id = NEW.source_event_id AND event = NEW.event
+                  AND source = NEW.source AND context = NEW.context);
+        END;" >/dev/null
+}
+
 # Ensure the database and all tables exist. Fast-path: skip if file exists.
 # Sets global _INTERSPECT_DB to the resolved path for callers.
 _interspect_ensure_db() {
@@ -548,6 +571,7 @@ SKILLMIGRATE
         sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN baseline_pattern_counts TEXT;" 2>/dev/null || true
         # Create sentinels table for TTL caching (og7m.19: system breaker)
         sqlite3 "$_INTERSPECT_DB" "CREATE TABLE IF NOT EXISTS sentinels (key TEXT PRIMARY KEY, value TEXT NOT NULL);" 2>/dev/null || true
+        _interspect_ensure_mutation_guard "$_INTERSPECT_DB" || true
         # Ensure overlays directory exists (Type 1 modifications)
         mkdir -p "$(dirname "$_INTERSPECT_DB")/overlays" 2>/dev/null || true
         # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
@@ -721,6 +745,7 @@ SQL
     # and unset here. Bug fix.
     sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN project TEXT DEFAULT '';" 2>/dev/null || true
     sqlite3 "$_INTERSPECT_DB" "ALTER TABLE canary ADD COLUMN cohort_key TEXT DEFAULT '';" 2>/dev/null || true
+    _interspect_ensure_mutation_guard "$_INTERSPECT_DB" || true
 
     # Ensure durable cursor for kernel event consumer (E4.2/E4.5)
     _interspect_ensure_kernel_cursor || true
@@ -3107,19 +3132,8 @@ _interspect_consume_interlab_mutations() {
          LIMIT 100;" 2>/dev/null) || return 0
     [[ -z "$rows" || "$rows" == "[]" ]] && return 0
 
-    # The mutation store is shared, but each kernel keeps its own cursor, so a
-    # client using another kernel can offer a result that is already recorded.
-    # The database refuses the repeat, which also covers older clients. Context
-    # carries the creation time, so a new store that reuses ids is not refused.
-    local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
-    _interspect_sqlite_write "$db" "CREATE TRIGGER IF NOT EXISTS evidence_mutation_once
-        BEFORE INSERT ON evidence WHEN NEW.event = 'mutation_best'
-        BEGIN
-            SELECT RAISE(IGNORE) WHERE EXISTS (
-                SELECT 1 FROM evidence
-                WHERE source_event_id = NEW.source_event_id AND event = NEW.event
-                  AND source = NEW.source AND context = NEW.context);
-        END;" >/dev/null || return 0
+    # Without the guard a repeat could be recorded, so leave the cursor alone.
+    _interspect_ensure_mutation_guard "${_INTERSPECT_DB:-$(_interspect_db_path)}" || return 0
 
     local max_id="$since_id"
     # Walk each row as a compact JSON object emitted one-per-line by jq.
@@ -3145,6 +3159,14 @@ _interspect_consume_interlab_mutations() {
             --argjson mutation_id "$mid" \
             '{mutation_id:$mutation_id,hypothesis:$hypothesis,quality_signal:$quality,campaign_id:$campaign,created_at:$created}' \
             2>/dev/null) || continue
+        # Too long to be stored whole: lead with a checksum of the full result.
+        # Shorter results keep the format that older clients write.
+        if [[ "${#context}" -gt 500 ]]; then
+            local checksum
+            checksum=$(printf '%s' "$context" | cksum | tr ' ' '-') || continue
+            context=$(printf '%s' "$context" | jq --arg checksum "$checksum" \
+                '{mutation_id,result_checksum:$checksum} + .' 2>/dev/null) || continue
+        fi
 
         # source_kind=pattern (10th arg): a mutation is a pattern, not an agent.
         _interspect_insert_evidence \
