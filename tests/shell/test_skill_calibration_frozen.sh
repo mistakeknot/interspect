@@ -29,7 +29,7 @@ STUBS=(ingest-skill-audit score-skills signals/collect_error signals/collect_bea
        signals/collect_no_redirect signals/collect_tokens)
 for s in "${STUBS[@]}"; do
     [[ -f "$PLUGIN/scripts/$s.py" ]] || { echo "FAIL: no $s.py to stub"; exit 1; }
-    printf 'open(%s, "a").write("%s\\n")\n' "'$LOG'" "$s" > "$PLUGIN/scripts/$s.py"
+    printf '#!/usr/bin/env python3\nopen(%s, "a").write("%s\\n")\n' "'$LOG'" "$s" > "$PLUGIN/scripts/$s.py"
 done
 git -C "$PROJ" init -q
 export CLAUDE_PROJECT_DIR="$PROJ"
@@ -41,6 +41,10 @@ echo "=== Stubs log when run ==="
 python3 "$PLUGIN/scripts/score-skills.py"
 assert_eq "a started stub is seen" "$(cat "$LOG" 2>/dev/null)" "score-skills"
 rm -f "$LOG"
+chmod +x "$PLUGIN/scripts/signals/collect_error.py"
+"$PLUGIN/scripts/signals/collect_error.py"
+assert_eq "a stub started directly is seen" "$(cat "$LOG" 2>/dev/null)" "signals/collect_error"
+rm -f "$LOG"
 
 echo "=== Hooks start no skill script ==="
 echo '{"session_id":"s1"}' | hook interspect-session.sh
@@ -51,6 +55,12 @@ echo '{"session_id":"s1","tool_name":"Task","tool_input":{"subagent_type":"rev",
 assert_eq "tool hook succeeds on an agent call" "$?" "0"
 echo '{"session_id":"s1"}' | hook interspect-session-end.sh
 assert_eq "session end succeeds" "$?" "0"
+calibrate=$(awk '/^```bash$/{on=1;next} /^```$/{on=0} on' "$SRC_DIR/commands/calibrate.md")
+# It stops early on an empty database; ignore that so every step runs.
+CLAUDE_PLUGIN_ROOT="$PLUGIN" bash -c "exit() { :; }
+$calibrate
+echo reached-the-end" >"$TEST_DIR/calibrate.out" 2>&1
+assert_eq "every step of the calibrate command ran" "$(tail -1 "$TEST_DIR/calibrate.out")" "reached-the-end"
 sleep 3
 assert_eq "no skill script was started" "$(sort -u "$LOG" 2>/dev/null | tr '\n' ' ')" ""
 

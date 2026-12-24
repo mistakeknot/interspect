@@ -327,8 +327,7 @@ fi
 
 `_interspect_disable_skill_overlay` removes `~/.claude/skill-overlays/<skill>.md`,
 marks the `modifications` row `reverted`, and flips the `routing-overrides.json`
-`skill_tune` entry to `state='reverted'`. This is also the path the canary uses
-on an auto-revert (a >20%/signal AND >10%/composite regression).
+`skill_tune` entry to `state='reverted'`. Nothing calls it automatically.
 
 ### Report (Skill)
 

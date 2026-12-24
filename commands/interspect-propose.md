@@ -208,7 +208,8 @@ _interspect_read_routing_overrides | jq -r '.overrides[] | select(.kind=="skill_
 ```
 
 For each skill with ≥10 invocations whose worst signal shows a deficit (see the
-`skills` block in `routing-calibration.json`, or `scripts/score-skills.py`):
+`skills` block in `routing-calibration.json`; skill calibration is frozen, so say
+these scores are historical):
 1. Resolve the action: `ACTION=$(_interspect_select_skill_action "$skill")`
 2. Generate the body: `CONTENT=$(_interspect_generate_skill_overlay "$skill" "$ACTION")`
 3. Propose it: `_interspect_propose_skill_tune "$skill" "$ACTION" "$CONTENT" "$EVIDENCE_IDS"`

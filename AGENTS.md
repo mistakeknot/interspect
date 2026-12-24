@@ -177,8 +177,9 @@ When a routing override is applied, it enters a canary period:
 
 Skill overlays carry their own canary (`skill_canary_samples`, keyed by the
 applying `modifications.id`): the trigger is **any single signal regressing >20% AND
-the composite regressing >10%**, evaluated each calibrate cycle via
-`_interspect_evaluate_skill_canary` → auto-revert.
+the composite regressing >10%**, checked by
+`_interspect_evaluate_skill_canary`. No hook or command records samples or calls
+it, so overlays are not reverted automatically.
 
 ## Skill Calibration
 
@@ -207,8 +208,8 @@ and SQLite sidecars must be owned regular files with one link. New databases
 are created exclusively with mode `0600`. Invalid overrides fail telemetry
 without falling back to project storage. Keep the same environment when running
 shared-library analysis commands against that evidence; standalone Python
-collectors require their existing `--db` option. The hook's skill scorer uses
-the selected database and keeps its output, log and throttle beside it.
+collectors require their existing `--db` option. The skill scorer, when
+run by hand, uses its `--db` database and writes its output beside it.
 No data is migrated or deleted. The default remains project-local when the
 variable is unset; a set-but-empty value is invalid. Python is required only
 for override validation. Mode checks do not attest macOS ACLs; the operator

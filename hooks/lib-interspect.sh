@@ -5981,7 +5981,7 @@ _interspect_write_skill_overlay() {
     _interspect_upsert_skill_override "$skill" "$action" "active" "$evidence_ids" "$content" "$mod_id" "$canary_until"
 
     echo "SUCCESS: Skill overlay applied for ${skill} (${action}). Overlay: ${overlay_path}"
-    echo "Canary monitoring active until ${canary_until} (skill_canary_samples)."
+    echo "Skill calibration is frozen: nothing monitors this overlay or reverts it automatically."
     echo "To undo: /interspect:interspect-revert --source-kind=skill ${skill}"
     echo "modification_id=${mod_id}"
     return 0
