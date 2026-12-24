@@ -23,6 +23,7 @@ def gate_module():
     ('finding_id', 'p0-1', 'p0-1'), ('source', 'INTERFLUX:REVIEW:FD-SAFETY', 'fd-safety'),
     ('finding_id', 'P0-1', 'P0-1'), ('review_id', 'Run', 'Run'),
     ('review_id', 'basename@2026-02-14T08:45:32Z', 'basename@2026-02-14T08:45:32Z'),
+    ('source', 'pollard:fd-safety', 'fd-safety'), ('source', 'pollard:review:fd-safety', 'fd-safety'),
     ('source', 'interflux:fd-safety', 'fd-safety'), ('source', 'fd-a', 'fd-a'),
     ('override_reason', 'agent_wrong', 'agent_wrong'),
     ('session_id', 's' * 128, 's' * 128),

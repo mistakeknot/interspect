@@ -1075,14 +1075,17 @@ _interspect_get_classified_patterns() {
     [[ -f "$db" ]] || return 1
     _interspect_load_confidence
 
-    # Query with normalization: merge interflux:fd-X and interflux:review:fd-X
+    # Query with normalization: merge pollard:[review:]fd-X, and the plugin's former
+    # name interflux:[review:]fd-X in older evidence,
     # into fd-X for routing-eligible patterns. Non-fd-* sources pass through unchanged.
     # Quarantine filter: exclude evidence still within quarantine period (rsj.1.4).
     sqlite3 -separator '|' "$db" "
         SELECT
             CASE
                 WHEN gate_version = 2 THEN gate_source
-                WHEN source LIKE 'interflux:review:fd-%' THEN SUBSTR(source, 19)
+                WHEN source LIKE 'pollard:review:fd-%' THEN SUBSTR(source, 16)
+                WHEN source LIKE 'pollard:fd-%' THEN SUBSTR(source, 9)
+                WHEN source LIKE 'interflux:review:fd-%' THEN SUBSTR(source, 18)
                 WHEN source LIKE 'interflux:fd-%' THEN SUBSTR(source, 11)
                 ELSE source
             END as norm_source,
@@ -1103,16 +1106,20 @@ _interspect_get_classified_patterns() {
 # ─── Agent Name Normalization ────────────────────────────────────────────────
 
 # Normalize agent source names to canonical fd-* format for routing.
-# Strips interflux: and interflux:review: prefixes.
+# Strips pollard:[review:], and the plugin's former name interflux:[review:].
 # Non-fd-* names pass through unchanged.
 # Args: $1=source_name
 # Output: normalized name on stdout
 _interspect_normalize_agent_name() {
     local name="$1"
-    # Strip interflux:review: prefix first (more specific)
-    name="${name#interflux:review:}"
-    # Strip interflux: prefix
-    name="${name#interflux:}"
+    local prefix
+    # One prefix only, the more specific form first.
+    for prefix in pollard:review: pollard: interflux:review: interflux:; do
+        if [[ "$name" == "$prefix"* ]]; then
+            name="${name#"$prefix"}"
+            break
+        fi
+    done
     printf '%s' "$name"
 }
 
@@ -1151,7 +1158,7 @@ _interspect_is_routing_eligible() {
     local agent="$1"
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
 
-    # Normalize agent name (accept interflux:fd-* format, convert to fd-*)
+    # Normalize agent name (accept pollard:fd-* or interflux:fd-*, convert to fd-*)
     agent=$(_interspect_normalize_agent_name "$agent")
 
     # Validate normalized agent name format
@@ -1177,13 +1184,13 @@ _interspect_is_routing_eligible() {
         return 1
     fi
 
-    # Get agent_wrong percentage — query all name variants (fd-X, interflux:fd-X, interflux:review:fd-X)
+    # Get agent_wrong percentage — query all name variants (fd-X, and {pollard,interflux}:[review:]fd-X)
     # Include both manual overrides and disagreement-pipeline overrides
     # Quarantine filter: exclude evidence still within quarantine period (rsj.1.4)
     local total wrong pct
     local _qf="AND $(_interspect_eligible_sql) AND source_kind = 'agent'"
-    total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source = 'interflux:${escaped}' OR source = 'interflux:review:${escaped}') AND event IN ('override', 'disagreement_override') ${_qf};")
-    wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source = 'interflux:${escaped}' OR source = 'interflux:review:${escaped}') AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') ${_qf};")
+    total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source IN ('pollard:${escaped}', 'pollard:review:${escaped}', 'interflux:${escaped}', 'interflux:review:${escaped}')) AND event IN ('override', 'disagreement_override') ${_qf};")
+    wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source IN ('pollard:${escaped}', 'pollard:review:${escaped}', 'interflux:${escaped}', 'interflux:review:${escaped}')) AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') ${_qf};")
 
     if (( total == 0 )); then
         echo "not_eligible:no_override_events"
@@ -1204,7 +1211,7 @@ _interspect_is_routing_eligible() {
 # Filters classified patterns for: ready + routing-eligible + not already overridden.
 # Output: pipe-delimited rows: agent|event_count|session_count|project_count|agent_wrong_pct
 # Note: _interspect_is_routing_eligible handles multi-variant source names
-#       (fd-X, interflux:fd-X, interflux:review:fd-X) so pct is always correct.
+#       (fd-X, and {pollard,interflux}:[review:]fd-X) so pct is always correct.
 _interspect_get_routing_eligible() {
     local db="${_INTERSPECT_DB:-$(_interspect_db_path)}"
     [[ -f "$db" ]] || return 0
@@ -1241,8 +1248,8 @@ _interspect_get_routing_eligible() {
         escaped=$(_interspect_sql_escape "$src")
         local total wrong pct
         local _qf="AND $(_interspect_eligible_sql) AND source_kind = 'agent'"
-        total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source = 'interflux:${escaped}' OR source = 'interflux:review:${escaped}') AND event IN ('override', 'disagreement_override') ${_qf};")
-        wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source = 'interflux:${escaped}' OR source = 'interflux:review:${escaped}') AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') ${_qf};")
+        total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source IN ('pollard:${escaped}', 'pollard:review:${escaped}', 'interflux:${escaped}', 'interflux:review:${escaped}')) AND event IN ('override', 'disagreement_override') ${_qf};")
+        wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE (COALESCE(gate_source, source) = '${escaped}' OR source IN ('pollard:${escaped}', 'pollard:review:${escaped}', 'interflux:${escaped}', 'interflux:review:${escaped}')) AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') ${_qf};")
         pct=$(( total > 0 ? wrong * 100 / total : 0 ))
 
         echo "${src}|${ec}|${sc}|${pc}|${pct}"
@@ -1942,17 +1949,15 @@ _interspect_approve_override_locked() {
     fi
 
     # 3. Compute confidence from evidence (inside lock — TOCTOU-safe)
-    #    Query all name variants: fd-X, interflux:fd-X, interflux:review:fd-X
+    #    Query all name variants: fd-X, and {pollard,interflux}:[review:]fd-X
     #    Evidence is recorded under prefixed names; routing uses short fd-X format.
     local escaped_agent
     escaped_agent=$(_interspect_sql_escape "$agent")
-    local escaped_prefixed escaped_review_prefixed
-    escaped_prefixed=$(_interspect_sql_escape "interflux:${agent}")
-    escaped_review_prefixed=$(_interspect_sql_escape "interflux:review:${agent}")
+    local agent_names="'${escaped_agent}', 'pollard:${escaped_agent}', 'pollard:review:${escaped_agent}', 'interflux:${escaped_agent}', 'interflux:review:${escaped_agent}'"
     _interspect_load_confidence
     local total wrong confidence
-    total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE COALESCE(gate_source, source) IN ('${escaped_agent}', '${escaped_prefixed}', '${escaped_review_prefixed}') AND source_kind = 'agent' AND event IN ('override', 'disagreement_override') AND $(_interspect_eligible_sql);")
-    wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE COALESCE(gate_source, source) IN ('${escaped_agent}', '${escaped_prefixed}', '${escaped_review_prefixed}') AND source_kind = 'agent' AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') AND $(_interspect_eligible_sql);")
+    total=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE COALESCE(gate_source, source) IN (${agent_names}) AND source_kind = 'agent' AND event IN ('override', 'disagreement_override') AND $(_interspect_eligible_sql);")
+    wrong=$(sqlite3 "$db" "SELECT COUNT(*) FROM evidence WHERE COALESCE(gate_source, source) IN (${agent_names}) AND source_kind = 'agent' AND event IN ('override', 'disagreement_override') AND override_reason IN ('agent_wrong', 'severity_miscalibrated') AND $(_interspect_eligible_sql);")
     if (( total > 0 )); then
         confidence=$(awk -v w="$wrong" -v t="$total" 'BEGIN {printf "%.2f", w/t}')
     else
@@ -3581,7 +3586,7 @@ _interspect_record_verdict() {
     # Ensure DB is set (consistent path for all inserts)
     _interspect_ensure_db || return 1
 
-    # Normalize agent name (strip interflux: prefix)
+    # Normalize agent name (strip plugin prefix)
     agent_name=$(_interspect_normalize_agent_name "$agent_name")
 
     # Build context JSON
@@ -4100,6 +4105,8 @@ rows = conn.execute(
     f"""
     SELECT
         COALESCE(e.gate_source, lower(CASE
+            WHEN e.source LIKE 'pollard:review:%' THEN SUBSTR(e.source, 16)
+            WHEN e.source LIKE 'pollard:%' THEN SUBSTR(e.source, 9)
             WHEN e.source LIKE 'interflux:review:%' THEN SUBSTR(e.source, INSTR(e.source, ':') + INSTR(SUBSTR(e.source, INSTR(e.source, ':') + 1), ':') + 1)
             WHEN e.source LIKE 'interflux:%' THEN SUBSTR(e.source, 11)
             ELSE e.source
