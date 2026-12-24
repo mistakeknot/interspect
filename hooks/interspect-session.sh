@@ -5,19 +5,23 @@
 # events and sweeps no verdicts. It still creates the project's database, because
 # other tools (Clavain's gauge gate, for one) record only into one that exists.
 #
-# Input: Hook JSON on stdin (not used)
+# Input: Hook JSON on stdin (session_id; without one, nothing is touched)
 # Output: additionalContext JSON when there is something to show, else nothing
 # Exit: 0 always (fail-open)
 
 set -uo pipefail
 trap 'exit 0' ERR
 
+# Read the input first, so the sender never hits a closed pipe.
+INPUT=$(cat)
+
 # Guard: fail-open if dependencies unavailable
 command -v jq &>/dev/null || exit 0
 command -v sqlite3 &>/dev/null || exit 0
 
-# Nothing in the input is needed; read it so the sender never hits a closed pipe.
-cat >/dev/null
+# Only a real session may create or migrate the database.
+SESSION_ID=$(jq -r '.session_id // empty' <<<"$INPUT" 2>/dev/null) || exit 0
+[[ -n "$SESSION_ID" ]] || exit 0
 
 # Source shared library
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
@@ -53,7 +57,7 @@ fi
 if (( ${#SUMMARY_PARTS[@]} > 0 )); then
     # Join parts with newlines (safe via jq)
     SUMMARY=$(printf '%s\n' "${SUMMARY_PARTS[@]}")
-    jq -n --arg ctx "$SUMMARY" '{"additionalContext":$ctx}'
+    jq -n --arg ctx "$SUMMARY" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$ctx}}'
 fi
 
 exit 0

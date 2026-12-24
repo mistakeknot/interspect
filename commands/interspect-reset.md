@@ -118,6 +118,6 @@ fi
 Cleared: {scope description}
 {if overrides reverted: "Reverted: {override_count} routing override(s)"}
 
-Interspect will begin collecting fresh evidence from the next session.
+Automatic collection is frozen, so nothing refills the cleared data. New corrections are still recorded.
 Run `/interspect:interspect-status` to verify clean state.
 ```

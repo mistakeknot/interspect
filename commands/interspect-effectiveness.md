@@ -1,13 +1,15 @@
 ---
 name: interspect-effectiveness
-description: Show routing effectiveness metrics — override rate trends, per-agent impact, and actionable recommendations
+description: Show stored correction and dispatch counts per agent. Override rates are frozen
 argument-hint: "[--window=30]"
 disable-model-invocation: true
 ---
 
 # Interspect Effectiveness
 
-Show the impact of routing changes on review quality.
+Show stored correction and dispatch counts per agent.
+
+**Override rates and trends are frozen.** A rate needs agent dispatches to divide by, and those are no longer recorded. The report's JSON still has `override_rate` and `prior` fields: never show them, compare them or base a recommendation on them.
 
 <effectiveness_args> #$ARGUMENTS </effectiveness_args>
 
@@ -54,28 +56,20 @@ Read from `_interspect_read_routing_overrides`. For each override with `action: 
 - Show agent name, how long ago it was applied
 - Query canary table for canary status (active/passed/alert)
 
-### 3. Aggregate Metrics
+### 3. Totals
 From REPORT JSON:
-- `Override rate: X%` with trend vs prior window from `.prior`
-- `Dispatches: N across M sessions`
 - `Corrections: N`
+- `Agent dispatches: N (stored history)`
+- `Override rate: not available (agent dispatches are no longer recorded)`
 
 ### 4. Per-Agent Table
-From REPORT `.agents` array, cross-referenced with `.prior`:
+From REPORT `.agents` array. It lists only agents with a stored dispatch in the window, so it is normally empty; then say "No stored dispatches in this window" and leave the table out.
 
-| Agent | Dispatches | Rate | Trend |
-|-------|-----------|------|-------|
-
-Compute trend by comparing current override_rate with prior:
-- Rate decreased by >2%: `↓ improving`
-- Rate increased by >2%: `↑ declining ⚠`
-- Within ±2%: `→ stable`
-- No prior data: `— new`
+| Agent | Corrections | Dispatches (stored) |
+|-------|-------------|---------------------|
 
 ### 5. Recommendations
-- Agent with override_rate > 50%: suggest reviewing `/interspect:interspect-evidence <agent>`, then `/interspect:interspect-override <agent>` if the user wants it excluded
-- Agent with declining trend (rate up >10%): warn and suggest `/interspect:interspect-evidence <agent>`
-- All stable/improving: "Routing is healthy"
+Make none from these counts, and never report routing as healthy. To look at an agent's corrections, use `/interspect:interspect-evidence <agent>`.
 
 ### 6. Global Mode (--global)
 
@@ -84,8 +78,6 @@ When `--global` is set, the report uses `_interspect_cross_project_report` which
 Additional display for global mode:
 - Header: `Cross-Project Routing Effectiveness — Last ${WINDOW} days (${project_count} projects)`
 - Add "Projects" column to per-agent table showing project count and list
-- Highlight agents appearing in >50% of projects with high override rates: "Consider global exclusion"
-- Show which projects each problematic agent appears in
 
 ### 7. Skill Mode (`--source-kind=skill`)
 

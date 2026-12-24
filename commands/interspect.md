@@ -28,7 +28,7 @@ DB=$(_interspect_db_path)
 
 ## Kernel Evidence (dual-read)
 
-Also query the Intercore kernel's `interspect_events` table for corrections that are not in the legacy store:
+Also query the Intercore kernel's `interspect_events` table for its own count of corrections. A manual correction is normally in both stores, so never add this count to the local one:
 
 ```bash
 KERNEL_COUNT=unavailable  # the reason goes to stderr

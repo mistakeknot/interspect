@@ -83,7 +83,11 @@ echo "=== What stays works without a session row ==="
 q "INSERT INTO sessions (session_id,start_ts,project) VALUES ('stored','2026-01-01T00:00:00Z','proj');
    INSERT INTO evidence (ts,session_id,seq,source,event,context,project) VALUES ('2026-01-01T00:00:00Z','stored',1,'fd-x','agent_dispatch','{}','proj');"
 STORED=$(q "SELECT * FROM sessions; SELECT * FROM evidence;")
-assert_eq "a start with stored rows says nothing" "$(start quiet startup)" ""
+# Resume the stored session itself: with a kernel run active, collection would link it.
+if (( HAVE_IC )); then
+    assert_eq "a kernel run is active" "$(lib '_interspect_run_id')" "$RUN"
+fi
+assert_eq "a start with stored rows says nothing" "$(start quiet startup)$(start stored resume)" ""
 assert_eq "stored rows are unchanged" "$(q "SELECT * FROM sessions; SELECT * FROM evidence;")" "$STORED"
 lib '_interspect_insert_evidence no-row fd-safety override agent_wrong "{}" interspect-correction' >/dev/null
 assert_eq "a manual correction is recorded" \
@@ -91,7 +95,7 @@ assert_eq "a manual correction is recorded" \
 printf '{"version":1,"overrides":[{"agent":"fd-kept-out","action":"exclude","reason":"r","evidence_ids":[],"created_by":"human"}]}\n' > .claude/routing-overrides.json
 q "INSERT INTO canary (file,commit_sha,group_id,applied_at,window_uses,window_expires_at,baseline_override_rate,baseline_fp_rate,baseline_finding_density,status)
    VALUES ('f','c','fd-alerted','2026-01-01T00:00:00Z',20,'2026-01-02T00:00:00Z',0,0,0,'alert');"
-OUT=$(start notices startup | jq -r .additionalContext)
+OUT=$(start notices startup | jq -r 'select(.hookSpecificOutput.hookEventName == "SessionStart") | .hookSpecificOutput.additionalContext')
 assert_eq "an exclusion is announced" "$(has "$OUT" "1 active exclusion(s): fd-kept-out")" "yes"
 assert_eq "a stored alert is announced" "$(has "$OUT" "Canary alert for fd-alerted")" "yes"
 assert_eq "nothing else is announced" "$(wc -l <<<"$OUT" | tr -d ' ')" "2"
@@ -100,6 +104,14 @@ echo "=== Nothing is written outside a project's own store ==="
 q "DELETE FROM evidence; DELETE FROM sessions;"
 assert_eq "input without a session id still succeeds" "$(printf '{}' | bash "$SRC_DIR/hooks/interspect-session.sh" >/dev/null 2>&1; echo $?)" "0"
 assert_eq "and records nothing" "$(rows)" "0/0"
+mkdir "$TEST_DIR/bare" && git -C "$TEST_DIR/bare" init -q
+for input in '{}' '{"session_id":""}' 'not json' ''; do
+    printf '%s' "$input" | CLAUDE_PROJECT_DIR="$TEST_DIR/bare" bash "$SRC_DIR/hooks/interspect-session.sh" >/dev/null 2>&1
+    assert_eq "input '$input' succeeds and touches no store" "$?/$(ls -A "$TEST_DIR/bare")" "0/.git"
+done
+mkdir "$TEST_DIR/bin"; for t in bash cat dirname; do ln -s "$(type -P $t)" "$TEST_DIR/bin/$t"; done
+head -c 1048576 /dev/zero | tr '\0' ' ' | PATH="$TEST_DIR/bin" bash "$SRC_DIR/hooks/interspect-session.sh" >/dev/null 2>&1
+assert_eq "without jq or sqlite3 it still reads all its input" "${PIPESTATUS[*]}" "0 0 0"
 
 echo ""
 echo "Passed: $PASS  Failed: $FAIL"

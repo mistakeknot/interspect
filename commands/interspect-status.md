@@ -148,16 +148,11 @@ Present as:
 
 ## Effectiveness
 
-```bash
-EFFECTIVENESS=$(_interspect_effectiveness_summary 2>/dev/null || echo "")
-```
+Show no override rate or trend. A rate needs agent dispatches to divide by, and those are no longer recorded. Present:
 
-Present if non-empty and not "insufficient data":
 ```
-### {EFFECTIVENESS}
+Effectiveness: not available (agent dispatches are no longer recorded)
 ```
-
-If it contains "insufficient data", show dimmed: `(Effectiveness: collecting data — need 60+ days of evidence)`
 
 ## Routing Overrides
 

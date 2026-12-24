@@ -53,7 +53,7 @@ interspect/
 │   ├── interspect-approve.md     # Frozen notice
 │   ├── interspect-health.md      # Signal diagnostics
 │   ├── interspect-tune.md        # Frozen notice
-│   ├── interspect-effectiveness.md  # Routing effectiveness metrics
+│   ├── interspect-effectiveness.md  # Stored counts per agent (rates frozen)
 │   ├── interspect-reset.md       # Nuclear reset
 │   ├── calibrate.md              # Frozen notice
 │   ├── calibrate-audit.md        # Calibration drift self-audit
@@ -107,7 +107,7 @@ them mid-task.
 | Command | Purpose |
 |---------|---------|
 | `/interspect:interspect-tune` ⌨ | Frozen; says so and does nothing |
-| `/interspect:interspect-effectiveness` ⌨ | Routing effectiveness — override rate trends, per-agent impact, recommendations |
+| `/interspect:interspect-effectiveness` ⌨ | Stored correction and dispatch counts per agent; override rates are frozen |
 | `/interspect:interspect-evidence` ⌨ | Detailed evidence for one agent — event breakdown, timeline, recent events |
 | `/interspect:interspect-health` ⌨ | Evidence store diagnostics — manual corrections, stored history, DB health |
 | `/interspect:interspect-override` ⌨ | Manually exclude an agent from flux-drive triage, bypassing evidence requirements |

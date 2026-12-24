@@ -203,5 +203,5 @@ Excluded **{AGENT}** from flux-drive reviews.
 Its effect is not monitored automatically.
 To undo: `/interspect:interspect-revert {AGENT}`
 
-> Manual overrides bypass evidence requirements. Interspect will still collect evidence for this agent — if the evidence later shows the agent is useful, `/interspect:interspect-status` will note the discrepancy.
+> Manual overrides bypass evidence requirements. Interspect no longer collects evidence, so it will not tell you if this exclusion turns out to be wrong. Review it yourself from time to time.
 ```
