@@ -129,5 +129,6 @@ Skill Calibration — Last ${WINDOW} days
 
 Recommendations:
 - Score < 0.5 with a degrading Δ: suggest `/interspect:interspect-tune --source-kind=skill <skill>`
-- Skill with an active overlay whose canary mean Δ is negative: warn it may auto-revert
-- All stable/improving: "Skill calibration is healthy"
+- Skill with an active overlay whose canary mean Δ is negative: suggest `/interspect:interspect-revert --source-kind=skill <skill>`; nothing reverts it automatically
+- All stable/improving: "No regression in the stored skill results"
+- Always: "Skill calibration is frozen; these results are historical"

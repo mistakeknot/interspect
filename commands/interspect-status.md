@@ -328,11 +328,12 @@ Present:
 {scored skills, worst score first}
 
 {if no skill_tune entries and no scores:
-  "No skill calibration yet. Run `/interspect:calibrate` after skills accumulate ≥10 invocations."}
+  "No stored skill results. Skill calibration is frozen, so none will be added."}
 ```
 
-A skill whose mean Δ is strongly negative is regressing — the calibrate cycle
-will auto-revert it once it clears the >20%/signal AND >10%/composite trigger.
+Say that these are historical results: skill calibration is frozen, and nothing
+monitors overlays or reverts them. If a skill with an active overlay has a strongly
+negative mean Δ, suggest `/interspect:interspect-revert --source-kind=skill <skill>`.
 
 ## Navigation
 

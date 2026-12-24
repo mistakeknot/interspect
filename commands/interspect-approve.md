@@ -181,7 +181,7 @@ If "Cancel": do nothing.
 
 ## Skill mode (`--source-kind=skill <skill>`)
 
-Promote a proposed `skill_tune` entry to active — this writes the overlay file and arms the canary.
+Promote a proposed `skill_tune` entry to active — this writes the overlay file. Skill calibration is frozen, so nothing monitors or reverts it automatically.
 
 ```bash
 SKILL="<skill>"   # e.g. clavain:work

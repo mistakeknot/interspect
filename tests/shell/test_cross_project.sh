@@ -2,7 +2,10 @@
 set -eo pipefail
 
 TEST_DIR=$(mktemp -d)
-trap 'rm -rf "$TEST_DIR"' EXIT
+# Tests point HOME inside this folder; restore it so removing the folder is
+# not mistaken for removing the home folder.
+REAL_HOME=$HOME
+trap 'HOME=$REAL_HOME; rm -rf "$TEST_DIR"' EXIT
 
 # Create fake project structure with interspect DBs
 for proj in proj-alpha proj-beta proj-gamma; do

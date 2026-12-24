@@ -177,17 +177,22 @@ When a routing override is applied, it enters a canary period:
 
 Skill overlays carry their own canary (`skill_canary_samples`, keyed by the
 applying `modifications.id`): the trigger is **any single signal regressing >20% AND
-the composite regressing >10%**, evaluated each calibrate cycle via
-`_interspect_evaluate_skill_canary` → auto-revert.
+the composite regressing >10%**, checked by
+`_interspect_evaluate_skill_canary`. No hook or command records samples or calls
+it, so overlays are not reverted automatically.
 
 ## Skill Calibration
+
+> **Frozen.** No hook or `/interspect:calibrate` run collects skill evidence,
+> signals or scores any more. Existing rows, tables and scripts stay, so old data
+> can still be read. The rest of this section describes the loop as it was built.
 
 Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 
 `~/.claude/audit.log` (tool=Skill) → `ingest-skill-audit.py` → `evidence(source_kind='skill')`
 → four collectors (`scripts/signals/collect_{tokens,bead_close,no_redirect,error}.py`) → `skill_signals`
 → `infer-skill-goals.py` (Haiku one-shot, `skill_goals`) → `score-skills.py` (weighted composite, `skills` block in `routing-calibration.json`, `schema_version:3`)
-→ `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override → canary → promote/auto-revert.
+→ `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override. The canary tables and helpers exist, but no hook or command ever sampled or evaluated them, so nothing was promoted or reverted automatically.
 
 - **Signal→goal mapping:** `tokens→speed`, `error→precision`, `no_redirect→precision` (0.5×), `bead_close→completeness`.
 - **Per-action autonomy:** `tighten_description` / `when_to_use_add` auto-apply under `/interspect:interspect-enable-autonomy`; `skill_md_body_rewrite` / `availability` are propose-only (safe-list in `skill-autonomy-policy.json`).
@@ -203,8 +208,8 @@ and SQLite sidecars must be owned regular files with one link. New databases
 are created exclusively with mode `0600`. Invalid overrides fail telemetry
 without falling back to project storage. Keep the same environment when running
 shared-library analysis commands against that evidence; standalone Python
-collectors require their existing `--db` option. The hook's skill scorer uses
-the selected database and keeps its output, log and throttle beside it.
+collectors require their existing `--db` option. The skill scorer, when
+run by hand, uses its `--db` database and writes its output beside it.
 No data is migrated or deleted. The default remains project-local when the
 variable is unset; a set-but-empty value is invalid. Python is required only
 for override validation. Mode checks do not attest macOS ACLs; the operator

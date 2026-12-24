@@ -5,7 +5,10 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TEST_DIR=$(mktemp -d)
 TEST_DIR=$(cd "$TEST_DIR" && pwd -P)
-trap 'rm -rf "${TEST_DIR:?}"' EXIT
+# Tests point HOME inside this folder; restore it so removing the folder is
+# not mistaken for removing the home folder.
+REAL_HOME=$HOME
+trap 'HOME=$REAL_HOME; rm -rf "${TEST_DIR:?}"' EXIT
 export HOME="$TEST_DIR/home" INTERLAB_MUTATIONS_DB="$TEST_DIR/none.db"
 mkdir -p "$HOME"
 unset CLAUDE_PROJECT_DIR INTERSPECT_PRIVATE_DB INTERSPECT_DB INTERCORE_DB CLAUDE_PLUGIN_ROOT
@@ -158,11 +161,11 @@ project hist-linked; mkdir -p "$P/$STATE"; ln -s "$HIST" "$P/$STATE/calibration-
 write_scores "$P"
 check "the other project's history is unchanged" "$(ls "$HIST")" old.json
 bare elsewhere; ELSEWHERE="$P"; P="$TEST_DIR/hist-linked"
-# Its own home: scoring runs at most once a day in each.
-(cd "$ELSEWHERE" && printf '{"session_id":"h1"}' | HOME="$TEST_DIR/home2" CLAUDE_PROJECT_DIR="$P" bash "$REPO_ROOT/hooks/interspect-session.sh" >/dev/null 2>&1)
-for _ in $(seq 100); do [[ -s "$P/$STATE/routing-calibration.json" ]] && break; sleep 0.1; done
-check "a session started elsewhere scored the selected project" "$([[ -s "$P/$STATE/routing-calibration.json" ]] && echo yes)" yes
-sleep 0.5
+# The hooks no longer score, so the hook makes the database and the scorer is run directly.
+(cd "$ELSEWHERE" && export CLAUDE_PROJECT_DIR="$P" \
+    && printf '{"session_id":"h1"}' | bash "$REPO_ROOT/hooks/interspect-session.sh" >/dev/null 2>&1
+    python3 "$REPO_ROOT/scripts/score-skills.py" --db "$P/$STATE/interspect.db" >/dev/null 2>&1)
+check "scoring started elsewhere wrote to the selected project" "$([[ -s "$P/$STATE/routing-calibration.json" ]] && echo yes)" yes
 check "and left the other project's history alone" "$(ls "$HIST")" old.json
 write_scores "$TEST_DIR/hist-other"
 check "a project's own history is still pruned and added to" "$(ls "$HIST" | grep -c old.json) $(ls "$HIST" | wc -l | tr -d ' ')" "0 1"

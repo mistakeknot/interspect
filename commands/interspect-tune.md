@@ -83,7 +83,8 @@ SIGNAL_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM skill_signals s WHERE skill_n
 INVS=$(_interspect_skill_invocation_count "$TARGET")
 HAS_GOALS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM skill_goals WHERE skill_name = '$TARGET';" 2>/dev/null || echo "0")
 ```
-- If `SIGNAL_COUNT` is 0: "No skill-signal evidence for $TARGET. Run the collectors (`/interspect:calibrate` runs them) after the skill has been invoked." → stop.
+- If `SIGNAL_COUNT` is 0: "No skill-signal evidence for $TARGET. Skill collection is frozen, so no new signals will arrive." → stop.
+- Otherwise say: "Skill collection is frozen. These signals are historical, and nothing monitors or reverts an applied overlay."
 - If `HAS_GOALS` is 0: warn "No goal weights for $TARGET — run `scripts/infer-skill-goals.py --skill $TARGET` for a precise score. Proceeding with signal-only action selection."
 - Existing overlay at `~/.claude/skill-overlays/$TARGET.md` → ask "Revert and regenerate?" (revert via `_interspect_disable_skill_overlay`).
 
@@ -156,7 +157,7 @@ else
     _interspect_propose_skill_tune "$TARGET" "$ACTION" "$CONTENT" "$EVIDENCE_IDS"
 fi
 ```
-- **Auto-apply** writes `~/.claude/skill-overlays/$TARGET.md` (the skill loader merges it over the source SKILL.md), records a `modifications` row (`mod_type='skill_tune'`), a `routing-overrides.json` entry (`kind='skill_tune'`, `state='active'`), and arms the canary (`skill_canary_samples`).
+- **Auto-apply** writes `~/.claude/skill-overlays/$TARGET.md` (the skill loader merges it over the source SKILL.md), records a `modifications` row (`mod_type='skill_tune'`), a `routing-overrides.json` entry (`kind='skill_tune'`, `state='active'`), and stores a canary window. Nothing samples or evaluates that window, so a bad overlay is not reverted automatically.
 - **Propose** records the `modifications` row (`status='proposed'`) and the override entry (`state='proposed'`) only — no overlay file is written, so the loader does not pick it up.
 
 ## Summary
@@ -166,8 +167,8 @@ fi
 Report:
 - Action chosen and whether it auto-applied or was proposed
 - Overlay path (`~/.claude/skill-overlays/$TARGET.md`) when applied; `modification_id`
-- Canary window (20 invocations / 14 days; per-signal deltas in `skill_canary_samples`)
-- Next: "`/interspect:interspect-status --source-kind=skill` to monitor, `/interspect:interspect-revert --source-kind=skill $TARGET` to undo"
+- That the overlay is not monitored: skill calibration is frozen, so judge its effect by hand
+- Next: "`/interspect:interspect-status --source-kind=skill` to view stored results, `/interspect:interspect-revert --source-kind=skill $TARGET` to undo"
 
 ### Agent mode
 

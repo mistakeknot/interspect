@@ -1,7 +1,7 @@
 {
   "name": "interspect",
   "version": "0.1.28",
-  "description": "Agent and skill performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy and skill quality, proposes routing overrides and skill overlays for underperformers, and monitors canary periods. Companion plugin for Clavain.",
+  "description": "Agent performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy, proposes routing overrides for underperformers, and monitors canary periods. Skill calibration is frozen; its stored data stays readable. Companion plugin for Clavain.",
   "license": "MIT",
   "keywords": [
     "profiler",
@@ -14,7 +14,7 @@
   "author": "mistakeknot",
   "interface": {
     "displayName": "interspect",
-    "shortDescription": "Agent and skill performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy and ski..."
+    "shortDescription": "Agent performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy."
   },
   "commands": "./commands/",
   "hooks": [

@@ -179,8 +179,6 @@ assert_eq "intermesh: receipt ingestion is idempotent" "$R_EV2" "2"
 python3 "$SCRIPT_DIR/scripts/signals/collect_error.py" --db "$RDB" 2>/dev/null
 R_SIG2=$(sqlite3 "$RDB" "SELECT COUNT(*) FROM skill_signals;")
 assert_eq "intermesh: route decisions are excluded from outcome collectors" "$R_SIG2" "0"
-assert_eq "intermesh: Stop hook drains receipts for outcome attachment" \
-    "$(grep -c -- '--format intermesh' "$SCRIPT_DIR/hooks/interspect-session-end.sh")" "1"
 
 echo ""
 echo "─────────────────────────"
