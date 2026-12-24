@@ -1,6 +1,6 @@
 {
   "name": "interspect",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "description": "Agent performance profiler and routing optimizer. Collects evidence about flux-drive agent accuracy, proposes routing overrides for underperformers, and monitors canary periods. Skill calibration is frozen; its stored data stays readable. Companion plugin for Clavain.",
   "license": "MIT",
   "keywords": [
