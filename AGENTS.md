@@ -124,6 +124,46 @@ them mid-task.
 | `interspect-evidence.sh` | PostToolUse (Task) | Record evidence from Task tool use |
 | `interspect-session-end.sh` | Stop | Close session record |
 
+## Project root
+
+One rule resolves the project root across hooks, commands, and standalone Python
+scripts (`_interspect_project_root` in `hooks/lib-interspect.sh`,
+`resolve_project_root` in `scripts/project_root.py`): `CLAUDE_PROJECT_DIR` if
+set, otherwise the git repository root. It never walks ancestor `.clavain`
+directories, never falls back to the current working directory, and refuses `/`,
+shared temp directories (`/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`,
+`/dev/shm`), symlinks to them, non-directories, a relative `CLAUDE_PROJECT_DIR`,
+and paths that contain a newline. A path containing `..` is resolved to its real
+folder first, because after a link `..` can name two different folders. Callers
+must handle failure without constructing paths such as `/.clavain/...`.
+
+- **Project files:** get every default path below the root from
+  `_interspect_project_path` or `_interspect_project_db` (shell), or `project_path`
+  or `project_db` (Python). They refuse a symbolic link in any part below the root
+  and a file with more than one hard link, because either can belong to another
+  project. A database is refused with its `-wal`, `-shm`, `-journal`, lock and cache
+  files. The root itself may be a link, and `INTERSPECT_PRIVATE_DB` may point
+  elsewhere.
+- **Unknown counts:** print `unavailable (<reason>)`, never 0.
+- **Collectors:** `--limit` counts signals written, not rows examined, so rows
+  without an answer stay pending and never hide later ones.
+- **Git:** call it through `_interspect_git -C "$root"`, never plain `git`.
+  Inherited variables such as `GIT_DIR` override `-C`, so the wrapper clears them.
+- **Kernel (`ic`):** call it through `_interspect_ic`, never plain `ic`, which
+  would pick a database at or above the current directory. A project without its
+  own `.clavain/intercore.db` gets no kernel reads or cursor changes. A stored
+  event position that `ic` could not read pauses all kernel evidence, because `ic`
+  would start again from 0 and repeat old events.
+  Hooks do this silently; `/interspect:interspect-status` shows the reason
+  (`_interspect_kernel_report`).
+- **`clavain-cli`:** it works on `$CLAVAIN_DIR/interspect`, so set `CLAVAIN_DIR` to
+  the selected project's `.clavain`.
+
+Explicit overrides keep their documented behavior: `INTERSPECT_PRIVATE_DB`
+redirects hook/library evidence storage, `INTERSPECT_DB` overrides the ledger
+path in `scripts/harness_write.py`, and `--db`/`--repo-root` override standalone
+Python scripts.
+
 ## Core Library
 
 `hooks/lib-interspect.sh` (114KB) is the monolithic core. All commands source it. Discovery path: first checks `~/.claude/plugins/cache/*/clavain/*/hooks/lib-interspect.sh`, then `~/projects/*/os/clavain/hooks/lib-interspect.sh`. Uses path search (not `$CLAUDE_PLUGIN_ROOT`) to enable sourcing from Clavain hooks.
@@ -137,17 +177,22 @@ When a routing override is applied, it enters a canary period:
 
 Skill overlays carry their own canary (`skill_canary_samples`, keyed by the
 applying `modifications.id`): the trigger is **any single signal regressing >20% AND
-the composite regressing >10%**, evaluated each calibrate cycle via
-`_interspect_evaluate_skill_canary` → auto-revert.
+the composite regressing >10%**, checked by
+`_interspect_evaluate_skill_canary`. No hook or command records samples or calls
+it, so overlays are not reverted automatically.
 
 ## Skill Calibration
+
+> **Frozen.** No hook or `/interspect:calibrate` run collects skill evidence,
+> signals or scores any more. Existing rows, tables and scripts stay, so old data
+> can still be read. The rest of this section describes the loop as it was built.
 
 Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 
 `~/.claude/audit.log` (tool=Skill) → `ingest-skill-audit.py` → `evidence(source_kind='skill')`
 → four collectors (`scripts/signals/collect_{tokens,bead_close,no_redirect,error}.py`) → `skill_signals`
 → `infer-skill-goals.py` (Haiku one-shot, `skill_goals`) → `score-skills.py` (weighted composite, `skills` block in `routing-calibration.json`, `schema_version:3`)
-→ `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override → canary → promote/auto-revert.
+→ `/interspect:interspect-tune --source-kind=skill` → overlay at `~/.claude/skill-overlays/` + `kind:"skill_tune"` override. The canary tables and helpers exist, but no hook or command ever sampled or evaluated them, so nothing was promoted or reverted automatically.
 
 - **Signal→goal mapping:** `tokens→speed`, `error→precision`, `no_redirect→precision` (0.5×), `bead_close→completeness`.
 - **Per-action autonomy:** `tighten_description` / `when_to_use_add` auto-apply under `/interspect:interspect-enable-autonomy`; `skill_md_body_rewrite` / `availability` are propose-only (safe-list in `skill-autonomy-policy.json`).
@@ -163,8 +208,8 @@ and SQLite sidecars must be owned regular files with one link. New databases
 are created exclusively with mode `0600`. Invalid overrides fail telemetry
 without falling back to project storage. Keep the same environment when running
 shared-library analysis commands against that evidence; standalone Python
-collectors require their existing `--db` option. The hook's skill scorer uses
-the selected database and keeps its output, log and throttle beside it.
+collectors require their existing `--db` option. The skill scorer, when
+run by hand, uses its `--db` database and writes its output beside it.
 No data is migrated or deleted. The default remains project-local when the
 variable is unset; a set-but-empty value is invalid. Python is required only
 for override validation. Mode checks do not attest macOS ACLs; the operator

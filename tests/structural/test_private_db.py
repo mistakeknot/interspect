@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
-import time
 
 import pytest
 
@@ -47,13 +46,6 @@ def test_private_override_records_real_session_without_project_writes(tmp_path):
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT session_id FROM sessions").fetchall() == [("private-state-test",)]
         assert connection.execute("SELECT project FROM sessions").fetchone()[0] == project.name
-    # The scorer runs asynchronously; its atomically written output is the
-    # completion boundary. Observe it before asserting repository preservation.
-    for _ in range(100):
-        if (state / "routing-calibration.json").exists():
-            break
-        time.sleep(0.05)
-    assert (state / "routing-calibration.json").exists()
     p = subprocess.run(["bash", str(ROOT / "hooks/interspect-session-end.sh")],
                        input=json.dumps({"session_id": "private-state-test"}), text=True,
                        capture_output=True, cwd=project, env=env, timeout=30)

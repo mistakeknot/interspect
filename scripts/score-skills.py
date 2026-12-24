@@ -87,24 +87,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import NamedTuple
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 from routing_calibration_writer import CalibrationWriteError, merge_calibration
 from interspect_gate import eligible_sql, skill_signal_eligible_sql
+from project_root import ProjectRootError, default_db_path, resolve_project_root
 
 
-# ─── Repo-root / DB discovery (mirrors ingest-skill-audit.py) ────────────────
+# ─── Repo-root / DB discovery (shared project_root rule) ─────────────────────
 
 
-def find_repo_root(start: Path) -> Path:
-    p = start.resolve()
-    while p != p.parent:
-        if (p / ".clavain").exists() or (p / ".git").exists():
-            return p
-        p = p.parent
-    return start.resolve()
-
-
-def default_db_path(repo_root: Path) -> Path:
-    return repo_root / ".clavain" / "interspect" / "interspect.db"
+def find_repo_root(start: Path | None = None) -> Path:
+    return resolve_project_root(start)
 
 
 # ─── Signal → goal mapping ───────────────────────────────────────────────────
@@ -655,13 +650,18 @@ def main() -> int:
         help="Disable variance-aware signal weighting (recover legacy static-weight "
         "composite for comparison/regression).",
     )
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--repo-root", default=None)
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = (
-        Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
-    )
+    if args.db:
+        db_path = Path(os.path.expanduser(args.db))
+    else:
+        try:
+            repo_root = resolve_project_root(args.repo_root)
+            db_path = default_db_path(repo_root)
+        except ProjectRootError as exc:
+            print(f"score-skills: {exc}", file=sys.stderr)
+            return 1
     if not db_path.exists():
         print(
             f"score-skills: DB not found at {db_path} — "

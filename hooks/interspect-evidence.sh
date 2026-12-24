@@ -36,16 +36,6 @@ fi
 # Ensure DB exists
 _interspect_ensure_db || exit 0
 
-# Skill evidence ingest: cheap incremental drain of the
-# tool-invocation log into evidence + skill_signals. Fire-and-forget,
-# backgrounded — must never block or fail the hook. The watermark keeps
-# repeated runs cheap. Throttled to Skill PostToolUse events so we don't spawn
-# a subprocess on every tool call; the SessionStart catch-up covers the rest.
-if [[ "$TOOL_NAME" == "Skill" ]] && command -v python3 &>/dev/null; then
-    ( python3 "${SCRIPT_DIR}/../scripts/ingest-skill-audit.py" \
-        --db "$_INTERSPECT_DB" >/dev/null 2>&1 || true ) &
-fi
-
 # Only process Task tool (agent dispatch)
 [[ "$TOOL_NAME" == "Task" ]] || exit 0
 

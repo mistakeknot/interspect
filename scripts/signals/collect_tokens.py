@@ -43,12 +43,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    default_db_path,
+    Answer,
+    ProjectRootError,
+    SkillEvidence,
+    collect_pending,
     eligible_sql,
-    find_repo_root,
     log,
     pending_evidence,
-    write_signal,
+    resolve_db_and_root,
 )
 
 SIGNAL_KIND = "tokens"
@@ -152,13 +154,17 @@ def transcript_tokens(path: Path) -> int | None:
                     continue
                 try:
                     obj = json.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):
                     continue
-                if obj.get("type") != "assistant":
+                if not isinstance(obj, dict) or obj.get("type") != "assistant":
                     continue
-                usage = (obj.get("message") or {}).get("usage")
+                message = obj.get("message")
+                usage = message.get("usage") if isinstance(message, dict) else None
                 if usage:
-                    total += _usage_tokens(usage)
+                    try:
+                        total += _usage_tokens(usage)
+                    except (ArithmeticError, TypeError, ValueError):
+                        return None  # a partial sum would look like a cheap session
                     found = True
     except OSError:
         return None
@@ -170,7 +176,7 @@ def _load_cache(path: Path | None) -> dict:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, RecursionError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -240,19 +246,20 @@ def collect(
         "skipped_no_session_tokens": 0,
         "skipped_no_cohort": 0,
         "skipped_dup": 0,
+        "skipped_error": 0,
         "cass_unavailable": 0,
         "deferred_indexing": 0,
     }
 
     if not cass_available():
         # Count all pending as skipped-for-cass so the report is honest.
-        pend = pending_evidence(conn, SIGNAL_KIND, limit)
+        pend = pending_evidence(conn, SIGNAL_KIND)
         stats["pending"] = len(pend)
         stats["cass_unavailable"] = len(pend)
         log("collect_tokens: cass unavailable — skipping all rows")
         return stats
 
-    pending = pending_evidence(conn, SIGNAL_KIND, limit)
+    pending = pending_evidence(conn, SIGNAL_KIND)
     stats["pending"] = len(pending)
     if not pending:
         return stats
@@ -325,11 +332,10 @@ def collect(
     skill_sessions_cache: dict[str, set[str]] = {}
     window_ms = window_days * 86400 * 1000
 
-    for ev in pending:
+    def find_answer(ev: SkillEvidence) -> Answer | str:
         sid = ev.session_id
         if sid not in sess_index:
-            stats["skipped_no_session_tokens"] += 1
-            continue
+            return "skipped_no_session_tokens"
         ws_key, started_ms, sess_tokens = sess_index[sid]
 
         # Baseline cohort: same workspace, within ±window, that did NOT run this
@@ -354,8 +360,7 @@ def collect(
             and abs(cstart - started_ms) <= window_ms
         ]
         if len(cohort) < min_cohort:
-            stats["skipped_no_cohort"] += 1
-            continue
+            return "skipped_no_cohort"
 
         baseline = statistics.median(cohort)
         baseline_std = statistics.pstdev(cohort) if len(cohort) > 1 else 0.0
@@ -371,16 +376,11 @@ def collect(
                 "cohort_n": len(cohort),
             }
         )
-        if dry_run:
-            stats["written"] += 1
-            continue
-        if write_signal(
-            conn, ev, SIGNAL_KIND, value, raw_value=float(sess_tokens), metadata=meta
-        ):
-            stats["written"] += 1
-        else:
-            stats["skipped_dup"] += 1
+        return Answer(value, float(sess_tokens), meta)
 
+    collect_pending(
+        conn, SIGNAL_KIND, pending, find_answer, stats, dry_run=dry_run, limit=limit
+    )
     return stats
 
 
@@ -388,14 +388,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--limit", type=int, default=None, help="Max signals to write")
+    ap.add_argument("--repo-root", default=None)
     ap.add_argument("--window-days", type=int, default=7, help="Baseline cohort ± window")
     ap.add_argument("--min-cohort", type=int, default=3, help="Min comparable sessions")
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    try:
+        db_path, _ = resolve_db_and_root(args.db, args.repo_root)
+    except ProjectRootError as exc:
+        log(f"collect_tokens: {exc}")
+        return 1
     if not db_path.exists():
         log(f"collect_tokens: DB not found at {db_path}")
         return 1
@@ -420,6 +423,7 @@ def main() -> int:
         f"collect_tokens: pending={stats['pending']} written={stats['written']} "
         f"skipped_no_session_tokens={stats['skipped_no_session_tokens']} "
         f"skipped_no_cohort={stats['skipped_no_cohort']} "
+        f"skipped_error={stats['skipped_error']} "
         f"cass_unavailable={stats['cass_unavailable']}"
         + ("  (dry-run)" if args.dry_run else "")
     )

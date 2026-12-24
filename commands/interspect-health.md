@@ -152,12 +152,12 @@ Report:
 ```
 
 Recommendations:
-- A signal with 0 rows: that collector isn't running — check `commands/calibrate.md` wiring and `scripts/signals/collect_<signal>.py`.
+- A signal with 0 rows: expected in a new database. Skill calibration is frozen, so nothing collects skill signals now.
 - `tokens` empty but others present: the CASS analytics join (`os/Alwe`) is unavailable — expected until CASS data lands.
-- Many dark skills: run `/interspect:calibrate` (drives the collectors) after invocations accumulate.
+- Dark skills: expected while skill calibration is frozen. Do not suggest running a collector.
 
 ## Edge Cases
 
 - **No database:** Report "Interspect database not initialized. It will be created automatically on next session start or when running `/interspect:interspect-correction`."
 - **All channels inactive:** This is normal for a fresh install. Guide the user to generate first evidence.
-- **No skill signals:** Skill calibration needs the collectors to have run at least once after a tracked skill was invoked; this is normal pre-adoption.
+- **No skill signals:** Expected. Skill calibration is frozen, so none will arrive. Do not suggest waiting or running a collector.

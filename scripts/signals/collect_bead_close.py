@@ -13,8 +13,9 @@ signal_kind: ``bead_close``
 We read ``.beads/issues.jsonl`` DIRECTLY (one JSON object per line) — never the
 ``bd`` CLI. Beads carry no ``project`` field, so the project is the
 ``.beads/issues.jsonl`` *file* we read; we resolve it from the evidence row's
-``project`` path (a repo path written by the tool-time adapter). The session DB
-itself usually lives in the same project, so we also fall back to the repo root.
+``project`` path (a repo path written by the tool-time adapter). Audit-log rows
+name no project, and nothing we record says reliably which one they came from, so
+they stay pending: the selected project is never used in place of a missing name.
 
 ═══ Matching heuristic (necessarily approximate — stays conservative) ═════════
 
@@ -30,6 +31,7 @@ Rationale: ``started_at`` marks entry into in_progress; the most-recently-
 started not-yet-closed bead is the best single guess for "what was being worked
 on". We deliberately SKIP rather than guess when:
 
+  - the row names no project (pending),
   - no ``.beads/issues.jsonl`` is found for the project (pending),
   - no bead has ``started_at <= invocation_ts`` (nothing was active; pending),
   - two or more candidate beads share the same latest ``started_at`` within a
@@ -58,11 +60,14 @@ from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import (  # noqa: E402
-    default_db_path,
-    find_repo_root,
+    Answer,
+    ProjectRootError,
+    SkillEvidence,
+    collect_pending,
     log,
     pending_evidence,
-    write_signal,
+    project_path,
+    resolve_db_and_root,
 )
 
 SIGNAL_KIND = "bead_close"
@@ -107,42 +112,43 @@ def load_beads(beads_path: Path) -> list[Bead]:
                 continue
             try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            bid = obj.get("id")
-            status = obj.get("status")
-            if not bid or not status:
-                continue
-            beads.append(
-                Bead(
-                    id=bid,
-                    status=status,
-                    started_at=_parse_ts(obj.get("started_at")),
-                    closed_at=_parse_ts(obj.get("closed_at")),
-                    updated_at=_parse_ts(obj.get("updated_at")),
+                bid = obj.get("id")
+                status = obj.get("status")
+                if not bid or not status:
+                    continue
+                beads.append(
+                    Bead(
+                        id=str(bid),
+                        status=str(status),
+                        started_at=_parse_ts(obj.get("started_at")),
+                        closed_at=_parse_ts(obj.get("closed_at")),
+                        updated_at=_parse_ts(obj.get("updated_at")),
+                    )
                 )
-            )
+            except (ArithmeticError, AttributeError, RecursionError, ValueError):
+                continue  # one unreadable line must not hide the others
     return beads
 
 
 # ─── .beads path resolution ──────────────────────────────────────────────────
 
 
-def resolve_beads_path(project: str, repo_root: Path) -> Path | None:
+def resolve_beads_path(project: str) -> Path | None:
     """Find a project's .beads/issues.jsonl.
 
-    The evidence ``project`` is a repo path string. Try it first, then the
-    interspect repo_root (sessions usually run in-project). Returns the first
-    existing path, else None.
+    ``project`` is a repo path string, and only that project's beads can answer
+    for the row. Returns None, which leaves the row pending, when the file is missing, when it
+    could belong to another project as well (see project_path), or when the name is
+    empty or not an absolute path (it would depend on the current directory).
     """
-    candidates: list[Path] = []
-    if project:
-        candidates.append(Path(os.path.expanduser(project)) / ".beads" / "issues.jsonl")
-    candidates.append(repo_root / ".beads" / "issues.jsonl")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    root = Path(os.path.expanduser(project))
+    if not root.is_absolute():
+        return None
+    try:
+        path = project_path(root, ".beads/issues.jsonl")
+    except ProjectRootError:
+        return None
+    return path if path.is_file() else None
 
 
 # ─── Attribution heuristic ───────────────────────────────────────────────────
@@ -208,7 +214,6 @@ def score_bead(
 
 def collect(
     conn: sqlite3.Connection,
-    repo_root: Path,
     *,
     dry_run: bool,
     limit: int | None,
@@ -222,18 +227,18 @@ def collect(
         "skipped_no_match": 0,
         "skipped_unresolved": 0,
         "skipped_dup": 0,
+        "skipped_error": 0,
     }
-    pending = pending_evidence(conn, SIGNAL_KIND, limit)
+    pending = pending_evidence(conn, SIGNAL_KIND)
     stats["pending"] = len(pending)
 
     # Cache parsed beads per resolved file (many invocations share a project).
     beads_cache: dict[str, list[Bead]] = {}
 
-    for ev in pending:
-        beads_path = resolve_beads_path(ev.project, repo_root)
+    def find_answer(ev: SkillEvidence) -> Answer | str:
+        beads_path = resolve_beads_path(ev.project)
         if beads_path is None:
-            stats["skipped_no_beads"] += 1
-            continue
+            return "skipped_no_beads"
         key = str(beads_path)
         if key not in beads_cache:
             beads_cache[key] = load_beads(beads_path)
@@ -241,29 +246,22 @@ def collect(
 
         inv_ts = _parse_ts(ev.ts)
         if inv_ts is None:
-            stats["skipped_no_match"] += 1
-            continue
+            return "skipped_no_match"
 
         bead = attribute_bead(beads, inv_ts, tie_window_s)
         if bead is None:
-            stats["skipped_no_match"] += 1
-            continue
+            return "skipped_no_match"
 
         scored = score_bead(bead, inv_ts, window_days)
         if scored is None:
-            stats["skipped_unresolved"] += 1
-            continue
+            return "skipped_unresolved"
 
         value, raw = scored
-        meta = json.dumps({"bead": bead.id, "bead_status": bead.status})
-        if dry_run:
-            stats["written"] += 1
-            continue
-        if write_signal(conn, ev, SIGNAL_KIND, value, raw_value=raw, metadata=meta):
-            stats["written"] += 1
-        else:
-            stats["skipped_dup"] += 1
+        return Answer(value, raw, json.dumps({"bead": bead.id, "bead_status": bead.status}))
 
+    collect_pending(
+        conn, SIGNAL_KIND, pending, find_answer, stats, dry_run=dry_run, limit=limit
+    )
     return stats
 
 
@@ -271,8 +269,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--db", default=None, help="Override interspect.db path")
     ap.add_argument("--dry-run", action="store_true", help="Project counts, no writes")
-    ap.add_argument("--limit", type=int, default=None, help="Max pending rows to process")
-    ap.add_argument("--repo-root", default=".")
+    ap.add_argument("--limit", type=int, default=None, help="Max signals to write")
+    ap.add_argument("--repo-root", default=None)
     ap.add_argument("--window-days", type=int, default=7, help="Close window after invocation")
     ap.add_argument(
         "--tie-window-s",
@@ -282,8 +280,11 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    repo_root = find_repo_root(Path(args.repo_root))
-    db_path = Path(os.path.expanduser(args.db)) if args.db else default_db_path(repo_root)
+    try:
+        db_path, _ = resolve_db_and_root(args.db, args.repo_root)
+    except ProjectRootError as exc:
+        log(f"collect_bead_close: {exc}")
+        return 1
     if not db_path.exists():
         log(f"collect_bead_close: DB not found at {db_path}")
         return 1
@@ -293,7 +294,6 @@ def main() -> int:
     try:
         stats = collect(
             conn,
-            repo_root,
             dry_run=args.dry_run,
             limit=args.limit,
             window_days=args.window_days,
@@ -308,7 +308,8 @@ def main() -> int:
         f"collect_bead_close: pending={stats['pending']} written={stats['written']} "
         f"skipped_no_beads={stats['skipped_no_beads']} "
         f"skipped_no_match={stats['skipped_no_match']} "
-        f"skipped_unresolved={stats['skipped_unresolved']}"
+        f"skipped_unresolved={stats['skipped_unresolved']} "
+        f"skipped_error={stats['skipped_error']}"
         + ("  (dry-run)" if args.dry_run else "")
     )
     return 0

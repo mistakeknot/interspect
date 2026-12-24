@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Regression test: signal collectors are bounded. The session hook runs each
-# collector under a timeout and a virtual-memory cap, collect_no_redirect
+# Regression test: signal collectors are bounded: collect_no_redirect
 # streams transcripts (and skips oversize ones), and collect_tokens caches
 # per-transcript totals so a pass only parses new transcripts.
 set -uo pipefail
@@ -11,10 +10,6 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 PASS=0; FAIL=0
 ok() { echo "  PASS: $1"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
-
-echo "=== hook bounds ==="
-grep -q 'timeout -k' "$SRC_DIR/hooks/interspect-session.sh" && ok "hook wraps collectors in timeout" || bad "hook has no timeout"
-grep -q 'ulimit -v' "$SRC_DIR/hooks/interspect-session.sh" && ok "hook sets a memory cap" || bad "hook has no memory cap"
 
 echo "=== no_redirect streams and caps ==="
 T="$TEST_DIR/s.jsonl"
