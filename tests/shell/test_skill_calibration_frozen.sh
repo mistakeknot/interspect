@@ -32,7 +32,7 @@ for s in "${STUBS[@]}"; do
     printf '#!/usr/bin/env python3\nopen(%s, "a").write("%s\\n")\n' "'$LOG'" "$s" > "$PLUGIN/scripts/$s.py"
 done
 git -C "$PROJ" init -q
-export CLAUDE_PROJECT_DIR="$PROJ"
+export CLAUDE_PROJECT_DIR="$PROJ" CLAUDE_PLUGIN_ROOT="$PLUGIN"
 cd "$PROJ" || exit 1
 DB="$PROJ/.clavain/interspect/interspect.db"
 hook() { bash "$PLUGIN/hooks/$1" >/dev/null 2>&1; }
@@ -57,7 +57,7 @@ echo '{"session_id":"s1"}' | hook interspect-session-end.sh
 assert_eq "session end succeeds" "$?" "0"
 calibrate=$(awk '/^```bash$/{on=1;next} /^```$/{on=0} on' "$SRC_DIR/commands/calibrate.md")
 # It stops early on an empty database; ignore that so every step runs.
-CLAUDE_PLUGIN_ROOT="$PLUGIN" bash -c "exit() { :; }
+bash -c "exit() { :; }
 $calibrate
 echo reached-the-end" >"$TEST_DIR/calibrate.out" 2>&1
 assert_eq "every step of the calibrate command ran" "$(tail -1 "$TEST_DIR/calibrate.out")" "reached-the-end"

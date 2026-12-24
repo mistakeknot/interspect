@@ -32,7 +32,7 @@ claude plugin update interspect@interagency-marketplace
 /interspect:interspect-disable-autonomy  # Disable autonomous mode
 /interspect:interspect-unblock      # Unblock stalled modification
 
-# Skill calibration (add --source-kind=skill to most commands)
+# Skill calibration, frozen: stored data only (add --source-kind=skill to most commands)
 /interspect:interspect-tune --source-kind=skill <plugin>:<skill>   # Generate a skill overlay
 /interspect:interspect-status --source-kind=skill                  # Skill calibration view
 /interspect:interspect-health --source-kind=skill                  # Skill signal coverage
@@ -73,8 +73,8 @@ store (`source_kind='skill'`), scored across four signals (`tokens`, `error`,
 description triggers too eagerly or too rarely — turned into an overlay at
 `~/.claude/skill-overlays/<plugin>:<skill>.md` that the skill loader merges over
 the source SKILL.md. Safe-list patches (`tighten_description`, `when_to_use_add`)
-auto-apply under autonomy with canary monitoring; body rewrites and availability
-changes are always propose-only. Interspect reads only `~/.claude/audit.log` for
+auto-apply under autonomy; body rewrites and availability changes are always
+propose-only. Nothing monitors an applied overlay or reverts it automatically. Interspect reads only `~/.claude/audit.log` for
 completed Claude skill invocations; `tool-time` keeps its own `events.jsonl`
 untouched.
 

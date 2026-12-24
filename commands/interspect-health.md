@@ -160,4 +160,4 @@ Recommendations:
 
 - **No database:** Report "Interspect database not initialized. It will be created automatically on next session start or when running `/interspect:interspect-correction`."
 - **All channels inactive:** This is normal for a fresh install. Guide the user to generate first evidence.
-- **No skill signals:** Skill calibration needs the collectors to have run at least once after a tracked skill was invoked; this is normal pre-adoption.
+- **No skill signals:** Expected. Skill calibration is frozen, so none will arrive. Do not suggest waiting or running a collector.

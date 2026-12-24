@@ -334,5 +334,5 @@ marks the `modifications` row `reverted`, and flips the `routing-overrides.json`
 ```
 Reverted skill overlay for **{skill}**.
 The overlay file was removed; the skill loader falls back to the source SKILL.md.
-Re-tune with `/interspect:interspect-tune --source-kind=skill {skill}` once new signals accumulate.
+Skill calibration is frozen, so no new signals will arrive. Re-tuning would use only stored ones.
 ```
