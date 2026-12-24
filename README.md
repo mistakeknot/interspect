@@ -62,6 +62,10 @@ artifact, preventing duplicate writes in one SessionEnd sequence.
 
 ## Skill Calibration
 
+> **Frozen.** No hook or `/interspect:calibrate` run collects skill evidence,
+> signals or scores any more. Existing rows, tables and scripts stay, so old data
+> can still be read. The rest of this section describes the loop as it was built.
+
 The same closed loop also tunes **skills**, not just agents. Every Claude Code
 `Skill` invocation captured in `~/.claude/audit.log` is drained into the evidence
 store (`source_kind='skill'`), scored across four signals (`tokens`, `error`,
@@ -74,7 +78,7 @@ changes are always propose-only. Interspect reads only `~/.claude/audit.log` for
 completed Claude skill invocations; `tool-time` keeps its own `events.jsonl`
 untouched.
 
-When Intermesh is installed, the Stop hook also drains
+When Intermesh is installed, the Stop hook also drained
 `~/.local/state/intermesh/routes.jsonl`. Each `intermesh.route.v1` candidate is
 stored as `skill_route` decision evidence with its `route_id`, but no success
 signal is created until an actual outcome is observed. Intermesh never writes

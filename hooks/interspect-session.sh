@@ -58,54 +58,8 @@ fi
 # Consume kernel events (catch up since last session)
 _interspect_consume_kernel_events "$SESSION_ID" 2>/dev/null || true
 
-# Skill evidence catch-up ingest: drain any Skill rows
-# accumulated since the last run into evidence + skill_signals. Backgrounded
-# and fail-open so it never delays or breaks session start.
-if command -v python3 &>/dev/null; then
-    ( python3 "${SCRIPT_DIR}/../scripts/ingest-skill-audit.py" \
-        --db "$_INTERSPECT_DB" >/dev/null 2>&1 || true ) &
-
-    # Skill-signal collectors: normalize pending skill
-    # evidence into skill_signals. The slow collectors (bead_close, no_redirect,
-    # tokens) read .beads/issues.jsonl, session transcripts, and cass — all
-    # fail-open. Backgrounded and capped via --limit so session start stays
-    # cheap. The inline 'error' signal is written by ingest, so its catch-up
-    # collector is omitted here.
-    #
-    # With many sessions starting at once (parallel agents on one host), each
-    # session used to launch its own copy of these collectors, which read whole
-    # transcripts, and the copies piled up and starved the machine. So only one
-    # catch-up pass runs per DB at a time (non-blocking flock; a session that
-    # loses the race skips, since the running pass drains the same backlog and
-    # the next session retries), and the pass runs at the lowest CPU and I/O
-    # priority. Without flock (e.g. stock macOS) it runs unserialized, as before.
-    _SIGNALS_DIR="${SCRIPT_DIR}/../scripts/signals"
-    if [[ -d "$_SIGNALS_DIR" ]]; then
-        (
-            if command -v flock &>/dev/null; then
-                exec 2>/dev/null 9>"${_INTERSPECT_DB}.collect.lock" || exit 0
-                flock -n 9 || exit 0
-            fi
-            _LOWPRI=()
-            command -v nice &>/dev/null && _LOWPRI+=(nice -n 19)
-            command -v ionice &>/dev/null && _LOWPRI=(ionice -c 3 ${_LOWPRI[@]+"${_LOWPRI[@]}"})
-            # Bounds per collector: wall-clock timeout and a virtual-memory cap
-            # (a runaway pass is killed rather than starving the host). Both
-            # tunable; set to 0 to disable.
-            _TMO="${INTERSPECT_COLLECT_TIMEOUT:-300}"
-            _MEM="${INTERSPECT_COLLECT_MEM_KB:-2097152}"
-            [[ "$_MEM" =~ ^[0-9]+$ && "$_MEM" -gt 0 ]] && ulimit -v "$_MEM" 2>/dev/null
-            _TMOCMD=()
-            if [[ "$_TMO" =~ ^[0-9]+$ && "$_TMO" -gt 0 ]] && command -v timeout &>/dev/null; then
-                _TMOCMD=(timeout -k 10 "$_TMO")
-            fi
-            for _c in collect_bead_close collect_no_redirect collect_tokens; do
-                ${_LOWPRI[@]+"${_LOWPRI[@]}"} ${_TMOCMD[@]+"${_TMOCMD[@]}"} python3 "${_SIGNALS_DIR}/${_c}.py" \
-                    --db "$_INTERSPECT_DB" --limit 200 >/dev/null 2>&1 || true
-            done
-        ) &
-    fi
-fi
+# Skill evidence ingest, the skill-signal collectors and skill scoring no longer
+# run automatically: skill calibration is frozen. Stored rows stay readable.
 
 # Classify session source for calibration weighting
 BEAD_ID=$(cat /tmp/interstat-bead-"${SESSION_ID}" 2>/dev/null || echo "")
@@ -173,25 +127,6 @@ if OVERLAY_DIR=$(_interspect_project_path ".clavain/interspect/overlays" 2>/dev/
             OVERLAY_TOKENS=$new_total
             SUMMARY_PARTS+=("[Interspect tuning for ${agent}]"$'\n'"${agent_content}")
         done
-    fi
-fi
-
-# --- Skill calibration (throttled, fail-open) ---------------------------
-# Refresh per-skill composite scores from collected signals at most once/24h.
-# score-skills.py makes no API calls; backgrounded so session start never blocks.
-CALIB_SENTINEL="${HOME}/.clavain/interspect/.skill-scoring-last-run"
-SCORE_SCRIPT="$(dirname "${BASH_SOURCE[0]}")/../scripts/score-skills.py"
-SCORE_COMMAND=(python3 "$SCORE_SCRIPT" --db "$_INTERSPECT_DB")
-SCORE_LOG="${HOME}/.clavain/logs/skill-scoring.log"
-if [[ "${INTERSPECT_PRIVATE_DB+x}" == x ]]; then
-    CALIB_SENTINEL="$(dirname "$_INTERSPECT_DB")/.skill-scoring-last-run"
-    SCORE_LOG="$(dirname "$_INTERSPECT_DB")/skill-scoring.log"
-fi
-if [[ -f "$SCORE_SCRIPT" ]] && command -v python3 >/dev/null 2>&1; then
-    if [[ ! -f "$CALIB_SENTINEL" ]] || [[ -n "$(find "$CALIB_SENTINEL" -mmin +1440 2>/dev/null)" ]]; then
-        mkdir -p "$(dirname "$CALIB_SENTINEL")" "$(dirname "$SCORE_LOG")"
-        touch "$CALIB_SENTINEL"
-        ( nohup "${SCORE_COMMAND[@]}" >> "$SCORE_LOG" 2>&1 & ) 2>/dev/null
     fi
 fi
 

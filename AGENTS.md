@@ -182,6 +182,10 @@ the composite regressing >10%**, evaluated each calibrate cycle via
 
 ## Skill Calibration
 
+> **Frozen.** No hook or `/interspect:calibrate` run collects skill evidence,
+> signals or scores any more. Existing rows, tables and scripts stay, so old data
+> can still be read. The rest of this section describes the loop as it was built.
+
 Generalizes the routing loop from `source_kind='agent'` to skills. Pipeline:
 
 `~/.claude/audit.log` (tool=Skill) → `ingest-skill-audit.py` → `evidence(source_kind='skill')`

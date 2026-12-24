@@ -21,7 +21,10 @@ set -eo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 TEST_DIR=$(mktemp -d)
-trap 'cd /; rm -rf "$TEST_DIR"' EXIT
+# Tests point HOME inside this folder; restore it so removing the folder is
+# not mistaken for removing the home folder.
+REAL_HOME=$HOME
+trap 'cd /; HOME=$REAL_HOME; rm -rf "$TEST_DIR"' EXIT
 
 # Isolate HOME so ~/.claude/skill-overlays writes never touch the real home.
 export HOME="$TEST_DIR/home"
