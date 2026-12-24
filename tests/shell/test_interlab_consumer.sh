@@ -144,6 +144,64 @@ INCR_ROWS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'inte
 assert_eq "incremental ingest picked up the new winner (now 3)" "$INCR_ROWS" "3"
 
 echo ""
+echo "=== A client with another kernel does not repeat recorded results ==="
+rm -f "$TEST_DIR"/.clavain/intercore.db*
+kernel init >/dev/null
+_interspect_consume_interlab_mutations "sess-4"
+assert_eq "lost cursor adds no repeats (still 3)" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "3"
+assert_eq "cursor still catches up" "$(kernel state get "$CURSOR_KEY" "global" 2>/dev/null)" "4"
+# An older client inserts directly, without any check of its own.
+COLS="ts, session_id, seq, source, event, context, project, source_event_id, source_kind"
+sqlite3 "$DB" "INSERT INTO evidence ($COLS) SELECT ts, 'old-client', 1, source, event, context, project, source_event_id, source_kind FROM evidence WHERE source LIKE 'interlab:%';"
+assert_eq "older client cannot repeat them either" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "3"
+# A replaced store starts its ids again; those are different results.
+sqlite3 "$INTERLAB_MUTATIONS_DB" "UPDATE mutations SET created_at='2026-07-01T00:00:00Z' WHERE id=1;"
+rm -f "$TEST_DIR"/.clavain/intercore.db*
+kernel init >/dev/null
+_interspect_consume_interlab_mutations "sess-5"
+assert_eq "a different result with a reused id is kept" \
+    "$(sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source LIKE 'interlab:%';")" "4"
+
+echo ""
+echo "=== Long results that share their first 500 characters stay separate ==="
+rows() { sqlite3 "$DB" "SELECT COUNT(*) FROM evidence WHERE source='interlab:$1';"; }
+new_kernel() { rm -f "$TEST_DIR"/.clavain/intercore.db*; kernel init >/dev/null; }
+LONG=$(printf 'x%.0s' {1..600})
+store() {
+    sqlite3 "$INTERLAB_MUTATIONS_DB" "DELETE FROM mutations; INSERT INTO mutations (id, task_type, hypothesis, quality_signal, is_new_best, created_at) VALUES (1, 'long', '$LONG$1', 1.0, 1, '$2');"
+    new_kernel
+}
+store " first" "2026-08-01T00:00:00Z"; _interspect_consume_interlab_mutations "sess-l1"
+new_kernel; _interspect_consume_interlab_mutations "sess-l2"
+assert_eq "a long result is recorded once" "$(rows long)" "1"
+store " second" "2026-08-01T00:00:00Z"; _interspect_consume_interlab_mutations "sess-l3"
+assert_eq "a different ending is kept" "$(rows long)" "2"
+store " second" "2026-08-02T00:00:00Z"; _interspect_consume_interlab_mutations "sess-l4"
+assert_eq "a different time is kept" "$(rows long)" "3"
+# An older client's cut context says too little to call it a repeat.
+OLD="INSERT INTO evidence ($COLS) VALUES ('t', 's', 1, 'interlab:old', 'mutation_best', '{\"hypothesis\": \"$LONG', 'p', '1', 'pattern');"
+sqlite3 "$DB" "$OLD"; sqlite3 "$DB" "$OLD"
+assert_eq "an older client's cut result is never dropped" "$(rows old)" "2"
+
+echo ""
+echo "=== Opening a store installs the guard with nothing to import ==="
+guard() { sqlite3 "$DB" "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='evidence_mutation_once';"; }
+sqlite3 "$DB" "DROP TRIGGER evidence_mutation_once;"
+# An older client records a result, this version opens the store with nothing new
+# to import, then the older client offers the result again from another kernel.
+OLD="INSERT INTO evidence ($COLS) VALUES ('t', 's', 1, 'interlab:rollback', 'mutation_best', '{' || char(10) || '  \"created_at\": \"2026-08-01T00:00:00Z\"' || char(10) || '}', 'p', '9', 'pattern');"
+sqlite3 "$DB" "$OLD"
+_interspect_ensure_db
+assert_eq "existing store" "$(guard)" "1"
+sqlite3 "$DB" "$OLD"
+assert_eq "an older client's repeat is refused after that" "$(rows rollback)" "1"
+rm -f "$DB" "$DB"-*
+_interspect_ensure_db
+assert_eq "new store" "$(guard)" "1"
+
+echo ""
 echo "================================"
 echo "PASS: $PASS  FAIL: $FAIL"
 [[ "$FAIL" -eq 0 ]]
