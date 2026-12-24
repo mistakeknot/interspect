@@ -24,7 +24,7 @@ if [[ -z "$INTERSPECT_LIB" || ! -f "$INTERSPECT_LIB" ]]; then
 fi
 source "$INTERSPECT_LIB"
 # Initialization (including the gate migration) must succeed before any
-# decision read or canary evaluation: a failed migration leaves prior exposed
+# decision read: a failed migration leaves prior exposed
 # evidence and aggregates in place.
 if ! _interspect_ensure_db; then
     echo "Error: Interspect initialization failed (gate migration or database error); stopping before any evidence is read." >&2
@@ -79,14 +79,9 @@ ALERT_CANARIES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary WHERE status = 'aler
 # Canaries retired by a gate migration (backing evidence re-quarantined): not monitoring
 REVIEW_CANARIES=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary WHERE status = 'needs_review';")
 
-# Get canary summary using shared function
+# Stored canary results. Canaries are frozen: nothing samples or judges them now.
 CANARY_SUMMARY=$(_interspect_get_canary_summary 2>/dev/null || echo "[]")
 CANARY_COUNT=$(sqlite3 "$DB" "SELECT COUNT(*) FROM canary;" 2>/dev/null || echo "unavailable")
-
-# Evaluate completed canaries on-demand
-_interspect_check_canaries >/dev/null 2>&1 || true
-# Re-query after evaluation
-CANARY_SUMMARY=$(_interspect_get_canary_summary 2>/dev/null || echo "[]")
 
 # Active modifications
 ACTIVE_MODS=$(sqlite3 "$DB" "SELECT COUNT(*) FROM modifications WHERE status = 'applied';")
@@ -122,7 +117,7 @@ Present as:
   - Expires: {window_expires_at}
   - Baseline: OR={baseline_override_rate}, FP={baseline_fp_rate}, FD={baseline_finding_density}
     {if status == "needs_review": "(invalidated by gate migration — NOT collecting; baseline and samples were cleared)"}
-    {else if baseline values are null: "(insufficient historical data — collecting)"}
+    {else if baseline values are null: "(insufficient historical data)"}
   - Current:  OR={avg_override_rate}, FP={avg_fp_rate}, FD={avg_finding_density}
     {if sample_count == 0: "(no samples yet)"}
   - Samples: {sample_count}
@@ -130,12 +125,12 @@ Present as:
   - {if status == "active" and uses_so_far > 0:
       Progress: [generate progress bar using uses_so_far/window_uses]}
   - Next action: {
-      status == "active": "Monitoring in progress"
+      status == "active": "Stored only. Canaries are frozen, so this one will not reach a verdict."
       status == "passed": "Override confirmed safe. No action needed."
       status == "alert": "Review quality may have degraded. Consider /interspect:interspect-revert {agent}."
       status == "expired_unused": "Window expired without usage. Override remains."
       status == "reverted": "Override was reverted. Canary closed."
-      status == "needs_review": "Backing evidence was re-quarantined by a gate migration; the old aggregate is retained in interspect_gate_override_review. Reconcile the override, then revert it (closes this canary) or re-apply it to start a fresh canary."
+      status == "needs_review": "Backing evidence was re-quarantined by a gate migration; the old aggregate is retained in interspect_gate_override_review. Reconcile the override, then revert it (closes this canary) or re-apply it by hand (no new canary is created)."
     }
 }
 
@@ -146,7 +141,7 @@ Present as:
   "**Action required:** {alert_canaries} canary alert(s) detected. Review overrides above and consider reverting."}
 
 {if canary_count == 0:
-  "No canaries. Canaries are created automatically when routing overrides are applied."}
+  "No canaries. Canary monitoring is frozen, so none are created."}
 
 ### Modifications: {active_mods} applied
 ```
@@ -187,7 +182,7 @@ Present routing overrides with actionable context:
   - if agent not in roster, flag as "orphaned"
   - show next-action hint}
 
-{if override_count >= 3: "Warning: High exclusion rate (N agents). Review agent roster or run `/interspect:interspect-propose` to check pattern health."}
+{if override_count >= 3: "Warning: High exclusion rate (N agents). Review the agent roster, or remove one with `/interspect:interspect-revert <agent>`."}
 
 > You can also hand-edit `.claude/routing-overrides.json` — set `"created_by": "human"` for custom overrides.
 ```
@@ -258,7 +253,7 @@ Present:
 {for each agent with overlays:
   - Canary column: "monitoring", "passed", "alert", "needs_review", or "none"
   - Next Action:
-    canary == "active": "Monitoring ({uses}/{window} uses)"
+    canary == "active": "Stored only, not monitored ({uses}/{window} uses)"
     canary == "alert": "Review — run /interspect:interspect-revert {agent}"
     canary == "passed": "Stable"
     canary == "needs_review": "Canary invalidated by gate migration — review, then revert or re-apply"
@@ -267,7 +262,7 @@ Present:
 }
 
 {if TOTAL_ACTIVE == 0 and OVERLAY_DIR exists:
-  "No active overlays. Use `/interspect:interspect-propose` to detect tuning-eligible patterns."}
+  "No active overlays."}
 {if not -d OVERLAY_DIR:
   "Overlays directory not initialized. Run any interspect command to create it."}
 ```
@@ -341,7 +336,7 @@ negative mean Δ, suggest `/interspect:interspect-revert --source-kind=skill <sk
 Run `/interspect` for pattern analysis.
 Run `/interspect:interspect-evidence <agent>` for detailed agent evidence.
 Run `/interspect:interspect-health` for signal diagnostics.
-Run `/interspect:interspect-propose` for routing override or overlay proposals.
+Run `/interspect:interspect-override <agent>` to exclude an agent by hand.
 Run `/interspect:interspect-revert <agent>` to remove an override or disable overlays.
 Run `/interspect:interspect-status --source-kind=skill` for the skill-calibration view.
 ```

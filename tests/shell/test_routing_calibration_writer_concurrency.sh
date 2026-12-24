@@ -37,7 +37,9 @@ wait_for_path() {
 }
 
 run_agent_writer() {
-    CLAUDE_PROJECT_DIR="$1" bash "$AGENT_WRITER" >/dev/null 2>&1
+    # Running the script directly is frozen; call its function in a fresh shell.
+    CLAUDE_PROJECT_DIR="$1" bash -c 'source "$1" && interspect_write_routing_calibration_main' \
+        _ "$AGENT_WRITER" >/dev/null 2>&1
 }
 
 run_skill_writer() {

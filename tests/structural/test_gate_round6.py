@@ -3,7 +3,6 @@ import importlib.util
 import json
 import os
 import sqlite3
-import shlex
 import shutil
 import subprocess
 import sys
@@ -182,7 +181,7 @@ def test_status_command_reports_needs_review_canaries():
 
 # ── Item 3: failed initialization is fatal in decision commands ────────────
 
-COMMANDS = ('interspect-status', 'interspect-propose', 'interspect-approve', 'interspect-tune')
+COMMANDS = ('interspect-status',)
 
 
 def bash_blocks(command):
@@ -263,24 +262,6 @@ def test_migration_rejects_unsafe_configured_overrides_path(db, bad):
                                      FLUX_ROUTING_OVERRIDES_PATH=bad))
     assert result.returncode != 0
     assert 'FLUX_ROUTING_OVERRIDES_PATH' in result.stderr
-
-
-def test_tool_mode_target_is_validated_and_escaped_before_sql(template, tmp_path):
-    database = tmp_path / '.clavain/interspect/interspect.db'
-    database.parent.mkdir(parents=True)
-    shutil.copyfile(template, database)
-    block = next(b for b in bash_blocks('interspect-tune') if 'PATTERN_COUNT' in b)
-    preamble = next(b for b in bash_blocks('interspect-tune') if '_interspect_ensure_db' in b)
-    hostile = "x' OR 1=1; DROP TABLE evidence; --"
-    result = run_block(preamble + f"\nTARGET={shlex.quote(hostile)}\n" + block, tmp_path,
-                       'echo "COUNT=${PATTERN_COUNT:-unset}"')
-    with sqlite3.connect(database) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='evidence'").fetchone()[0] == 1
-    assert result.returncode != 0 and 'COUNT=' not in result.stdout
-    assert 'Invalid tool source' in result.stderr
-    ok = run_block(preamble + "\nTARGET=Bash\n" + block, tmp_path, 'echo "COUNT=$PATTERN_COUNT"')
-    assert ok.returncode == 0, ok.stderr
-    assert 'COUNT=0' in ok.stdout
 
 
 # ── Round 7: databases already at revision 4 must still be repaired ─────────

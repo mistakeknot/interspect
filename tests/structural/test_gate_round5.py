@@ -209,15 +209,3 @@ def test_canary_uses_canonical_session_for_metrics_and_dedup(db):
     with sqlite3.connect(db) as conn:
         assert conn.execute('SELECT session_id,finding_density FROM canary_samples').fetchall() == [('abc', 8)]
         assert conn.execute('SELECT uses_so_far FROM canary').fetchone()[0] == 1
-
-
-@pytest.mark.parametrize('target', ["fd-a' OR 1=1 --", 'fd-%', '../fd-a', 'fd-a'])
-def test_tune_agent_validation_executes_shipped_snippet(db, target):
-    assert cli(db, 'insert', row()).returncode == 0  # held only
-    content = (ROOT / 'commands/interspect-tune.md').read_text()
-    snippet = content.split('### Agent mode (KIND=agent)', 1)[1].split('```bash', 1)[1].split('```', 1)[0]
-    result = shell(db, 'DB="$_INTERSPECT_DB"; TARGET="$1"; ' + snippet + '\nprintf "%s" "$CORRECTION_COUNT"', target)
-    if target == 'fd-a':
-        assert result.returncode == 0 and result.stdout == '0'
-    else:
-        assert result.returncode != 0, result.stdout

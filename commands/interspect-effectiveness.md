@@ -73,7 +73,7 @@ Compute trend by comparing current override_rate with prior:
 - No prior data: `— new`
 
 ### 5. Recommendations
-- Agent with override_rate > 50%: suggest `/interspect:interspect-propose`
+- Agent with override_rate > 50%: suggest reviewing `/interspect:interspect-evidence <agent>`, then `/interspect:interspect-override <agent>` if the user wants it excluded
 - Agent with declining trend (rate up >10%): warn and suggest `/interspect:interspect-evidence <agent>`
 - All stable/improving: "Routing is healthy"
 
@@ -128,7 +128,6 @@ Skill Calibration — Last ${WINDOW} days
 ```
 
 Recommendations:
-- Score < 0.5 with a degrading Δ: suggest `/interspect:interspect-tune --source-kind=skill <skill>`
 - Skill with an active overlay whose canary mean Δ is negative: suggest `/interspect:interspect-revert --source-kind=skill <skill>`; nothing reverts it automatically
 - All stable/improving: "No regression in the stored skill results"
 - Always: "Skill calibration is frozen; these results are historical"

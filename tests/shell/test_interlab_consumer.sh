@@ -202,6 +202,24 @@ _interspect_ensure_db
 assert_eq "new store" "$(guard)" "1"
 
 echo ""
+echo "=== A result that cannot be stored is offered again ==="
+sqlite3 "$INTERLAB_MUTATIONS_DB" "DELETE FROM mutations;
+    INSERT INTO mutations (id, task_type, hypothesis, quality_signal, is_new_best, created_at) VALUES
+    (1, 'retry', 'first', 1.0, 1, '2026-08-01T00:00:00Z'),
+    (2, 'retry', 'second', 1.0, 1, '2026-08-01T00:00:00Z'),
+    (3, 'retry', 'third', 1.0, 1, '2026-08-01T00:00:00Z');"
+new_kernel
+sqlite3 "$DB" "CREATE TRIGGER refuse_second BEFORE INSERT ON evidence WHEN NEW.source_event_id = '2'
+    BEGIN SELECT RAISE(ABORT, 'refused'); END;"
+rc=0; _interspect_insert_evidence sess-r0 interlab:retry mutation_best "" "{}" interspect-interlab-mutation 2 mutations "" pattern 2>/dev/null || rc=$?
+assert_eq "a failed write is reported" "$([[ $rc -ne 0 ]] && echo yes)" "yes"
+_interspect_consume_interlab_mutations "sess-r1"
+assert_eq "it stops at the result it could not store" "$(rows retry)" "1"
+sqlite3 "$DB" "DROP TRIGGER refuse_second;"
+_interspect_consume_interlab_mutations "sess-r2"
+assert_eq "the next session stores the rest, once" "$(rows retry)" "3"
+
+echo ""
 echo "================================"
 echo "PASS: $PASS  FAIL: $FAIL"
 [[ "$FAIL" -eq 0 ]]

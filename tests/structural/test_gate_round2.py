@@ -82,7 +82,7 @@ def test_r2_delegation_command_queries_exclude_held(db, query_index):
     assert result.stdout.strip() == ('0' if query_index < 3 else '')
 
 
-@pytest.mark.parametrize('reader', ['baseline', 'recurrence', 'tune'])
+@pytest.mark.parametrize('reader', ['baseline', 'recurrence'])
 def test_r3_quarantined_tool_rows_excluded(db, reader):
     result = shell(db, 'INTERSPECT_QUARANTINE_HOURS=48; '
                    '_interspect_insert_evidence sess tool:bash tool_error "" "{}" tool-time-pattern "" "" "" tool')
@@ -91,13 +91,8 @@ def test_r3_quarantined_tool_rows_excluded(db, reader):
     if reader == 'baseline':
         script = '_interspect_compute_tool_baseline tool:bash'
         expected = '{}'
-    elif reader == 'recurrence':
-        script = '_interspect_count_tool_pattern_recurrence tool:bash 2000-01-01'
-        expected = '0'
     else:
-        doc = (ROOT / 'commands/interspect-tune.md').read_text()
-        query = next(line for line in doc.splitlines() if line.startswith('PATTERN_COUNT='))
-        script = 'DB="$_INTERSPECT_DB"; TARGET=tool:bash; ' + query + '; echo "$PATTERN_COUNT"'
+        script = '_interspect_count_tool_pattern_recurrence tool:bash 2000-01-01'
         expected = '0'
     result = shell(db, script)
     assert result.returncode == 0, result.stderr

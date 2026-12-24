@@ -4,7 +4,7 @@
 
 ## Overview
 
-Agent performance profiler and routing optimizer — 0 skills, 18 commands, 0 agents, 3 hooks, 0 MCP servers. Companion plugin for Clavain. Collects evidence about flux-drive agent accuracy, proposes routing overrides, and monitors canary periods.
+Evidence recorder for flux-drive reviewers — 0 skills, 18 commands, 0 agents, 3 hooks, 0 MCP servers. Companion plugin for Clavain. Collects evidence about flux-drive agent accuracy, reports it, and applies exclusions made by hand. Reviewer picking is **frozen**: nothing samples or judges canaries, calibrates scores, proposes exclusions or loads overlays into a session.
 
 ## Quick Commands
 
@@ -100,11 +100,11 @@ an override or overlay also closes its `needs_review` canaries, and
 `/interspect:interspect-status` reports them as invalidated (not "collecting").
 `calibrate-audit.py` `defect_escape_rate` uses `skill_signal_eligible_sql`, so
 signals tied to ineligible, quarantined or missing invocations never count.
-`interspect-status`, `-propose`, `-approve` and `-tune` stop with an error when
+`interspect-status` stops with an error when
 `_interspect_ensure_db` (including the gate migration) fails, before any decision
-read or canary evaluation. Migration reconciles the validated
+read. Migration reconciles the validated
 `FLUX_ROUTING_OVERRIDES_PATH` (default `.claude/routing-overrides.json`) and fails
-on an unsafe path. Tool-mode tuning validates `$TARGET` and SQL-escapes it.
+on an unsafe path.
 
 Disagreements use `event_confidence()` to honor top-level or nested true flags
 regardless of dismissal reason, and reject malformed contexts/non-boolean flags.
@@ -164,7 +164,7 @@ structural and shell suites. The shared structural fixture package must be on
 - Namespace: `interspect:` (companion to Clavain)
 - Evidence stored in `.clavain/interspect/interspect.db` (SQLite)
 - Routing overrides written to `.claude/routing-overrides.json` (cross-repo contract)
-- Canary monitoring: 20-use window over 14 days, 20% alert threshold
+- Canary monitoring is frozen: stored canaries can be read, but none are created, sampled or judged
 - Protected paths enforced via `.clavain/interspect/protected-paths.json`
 - Discovery via clavain lib.sh `_discover_interspect_plugin()` looking for `hooks/lib-interspect.sh`
 - **Skill calibration (frozen; no hook or command collects or scores it now):** the routing loop also covers skills via `source_kind='skill'`. Evidence drains from `~/.claude/audit.log` only (tool-time keeps its own `events.jsonl` — no shared storage). Skill overlays live in `~/.claude/skill-overlays/<plugin>:<skill>.md`; per-action autonomy safe-list in `.clavain/interspect/skill-autonomy-policy.json` (`tighten_description`/`when_to_use_add` auto-apply; body rewrites/availability propose-only). Skill canaries use the `skill_canary_samples` table, NOT the agent-shaped `canary_samples`.
