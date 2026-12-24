@@ -213,7 +213,8 @@ sqlite3 "$DB" "CREATE TRIGGER refuse_second BEFORE INSERT ON evidence WHEN NEW.s
     BEGIN SELECT RAISE(ABORT, 'refused'); END;"
 rc=0; _interspect_insert_evidence sess-r0 interlab:retry mutation_best "" "{}" interspect-interlab-mutation 2 mutations "" pattern 2>/dev/null || rc=$?
 assert_eq "a failed write is reported" "$([[ $rc -ne 0 ]] && echo yes)" "yes"
-_interspect_consume_interlab_mutations "sess-r1"
+WARNED=$(_interspect_consume_interlab_mutations "sess-r1" 2>&1)
+assert_eq "it says which result is stuck" "$([[ "$WARNED" == *"interlab result 2 could not be stored"* ]] && echo yes)" "yes"
 assert_eq "it stops at the result it could not store" "$(rows retry)" "1"
 sqlite3 "$DB" "DROP TRIGGER refuse_second;"
 _interspect_consume_interlab_mutations "sess-r2"

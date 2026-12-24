@@ -165,14 +165,15 @@ Read routing overrides using the shared-lock reader (prevents torn reads during 
 
 ```bash
 OVERRIDES_JSON=$(_interspect_read_routing_overrides_locked)
-OVERRIDE_COUNT=$(echo "$OVERRIDES_JSON" | jq '.overrides | length')
+EXCLUSION_COUNT=$(echo "$OVERRIDES_JSON" | jq '[.overrides[] | select(.action == "exclude")] | length')
+PROPOSAL_COUNT=$(echo "$OVERRIDES_JSON" | jq '[.overrides[] | select(.action == "propose")] | length')
 OVERRIDES=$(echo "$OVERRIDES_JSON" | jq -r '.overrides[] | [.agent, .action, .reason, .created, .created_by] | @tsv')
 ```
 
 Present routing overrides with actionable context:
 
 ```
-### Routing Overrides: {override_count} active
+### Routing Overrides: {exclusion_count} active exclusion(s), {proposal_count} waiting proposal(s)
 
 | Agent | Action | Reason | Created | Source | Canary | Next Action |
 |-------|--------|--------|---------|--------|--------|-------------|
@@ -182,7 +183,7 @@ Present routing overrides with actionable context:
   - if agent not in roster, flag as "orphaned"
   - show next-action hint}
 
-{if override_count >= 3: "Warning: High exclusion rate (N agents). Review the agent roster, or remove one with `/interspect:interspect-revert <agent>`."}
+{if exclusion_count >= 3: "Warning: High exclusion rate (N agents). Review the agent roster, or remove one with `/interspect:interspect-revert <agent>`."}
 
 > You can also hand-edit `.claude/routing-overrides.json` — set `"created_by": "human"` for custom overrides.
 ```

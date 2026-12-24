@@ -1474,13 +1474,14 @@ _interspect_write_routing_overrides() {
 }
 
 # Check if an override exists for an agent.
-# Args: $1=agent_name
+# Args: $1=agent_name $2=action (optional; "exclude" ignores waiting proposals)
 # Returns: 0 if exists, 1 if not
 _interspect_override_exists() {
-    local agent="$1"
+    local agent="$1" action="${2:-}"
     local current
     current=$(_interspect_read_routing_overrides)
-    echo "$current" | jq -e --arg agent "$agent" '.overrides[] | select(.agent == $agent)' >/dev/null 2>&1
+    echo "$current" | jq -e --arg agent "$agent" --arg action "$action" \
+        '.overrides[] | select(.agent == $agent and ($action == "" or .action == $action))' >/dev/null 2>&1
 }
 
 # ─── Apply Routing Override ──────────────────────────────────────────────────
@@ -3135,11 +3136,15 @@ _interspect_consume_interlab_mutations() {
         fi
 
         # source_kind=pattern (10th arg): a mutation is a pattern, not an agent.
-        _interspect_insert_evidence \
+        # On failure keep the cursor on it: the next session retries, and later
+        # results wait rather than this one being lost.
+        if ! _interspect_insert_evidence \
             "$session_id" "interlab:${task_type}" "mutation_best" \
             "" "$context" "interspect-interlab-mutation" \
-            "$mid" "mutations" "" "pattern" \
-            2>/dev/null || break  # Keep the cursor on it; the next session retries.
+            "$mid" "mutations" "" "pattern" 2>/dev/null; then
+            echo "WARN: interlab result ${mid} could not be stored; the import waits there until it can." >&2
+            break
+        fi
 
         if [[ "$mid" -gt "$max_id" ]]; then
             max_id="$mid"

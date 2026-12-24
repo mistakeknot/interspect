@@ -88,14 +88,5 @@ stored results only and no snapshot is added or pruned.
 ## Scheduling
 
 There is nothing new to audit while calibration is frozen, so do not schedule
-this now. The earlier quarterly setup was:
-
-```bash
-# Via mk's scheduled-tasks MCP (preferred — see /schedule skill)
-/schedule "0 9 1 */3 *" "python3 ~/projects/Sylveste/interverse/interspect/scripts/calibrate-audit.py --repo-root=~/projects/Sylveste"
-
-# Or via cron directly
-echo '0 9 1 */3 * cd ~/projects/Sylveste && python3 interverse/interspect/scripts/calibrate-audit.py --repo-root=$(pwd) > /tmp/interspect-audit.log 2>&1' | crontab -
-```
-
-The audit is read-only, so it's safe to run at any frequency.
+this now. A run adds a consensus-trend record and writes its report; with no
+calibration stored it may still add the record before it stops.

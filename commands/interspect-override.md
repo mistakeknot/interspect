@@ -110,10 +110,10 @@ if ! _interspect_validate_agent_name "$AGENT"; then
 fi
 ```
 
-Check if already excluded:
+Check if already excluded (a waiting proposal does not count; excluding replaces it):
 
 ```bash
-if _interspect_override_exists "$AGENT"; then
+if _interspect_override_exists "$AGENT" exclude; then
     echo "${AGENT} is already excluded. Run /interspect:interspect-status to see overrides."
     # Stop here
 fi

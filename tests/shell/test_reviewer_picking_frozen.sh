@@ -112,6 +112,15 @@ assert_eq "exclude it again" "$(exclude fd-open)/$(state fd-open)" "rc=0/exclude
 assert_eq "exclude a second agent" "$(exclude fd-other)/$(state fd-other)" "rc=0/exclude"
 
 # Proposals can no longer be approved, so excluding by hand must replace one.
+# Run the command page's own check, then its status counts.
+block() { awk -v want="$2" '/^```bash/{b="";on=1;next} /^```/{if(on&&index(b,want)){printf "%s",b;exit} on=0;next} on{b=b $0 "\n"}' "$PLUGIN/commands/$1.md"; }
+GUARD=$(block interspect-override 'is already excluded')
+assert_eq "the override page has its check" "$(has "$GUARD" "_interspect_override_exists")" "yes"
+assert_eq "the page lets a waiting proposal be excluded" "$(lib "AGENT=fd-waiting; $GUARD")" ""
+assert_eq "the page stops for an excluded agent" "$(has "$(lib "AGENT=fd-kept-out; $GUARD")" "already excluded")" "yes"
+COUNTS=$(block interspect-status 'OVERRIDES_JSON=')
+assert_eq "status counts exclusions and proposals apart" "$(lib "$COUNTS"'
+echo "$EXCLUSION_COUNT/$PROPOSAL_COUNT"')" "3/1"
 assert_eq "exclude an agent that has a waiting proposal" "$(exclude fd-waiting)/$(state fd-waiting)" "rc=0/exclude"
 assert_eq "that is recorded too" "$(q "SELECT COUNT(*) FROM modifications WHERE group_id='fd-waiting';")" "1"
 assert_eq "excluding it again changes the entry, not the count" \
